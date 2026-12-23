@@ -169,12 +169,12 @@ bash train.sh --run-name copper-libero
 
 ### RoboTwin training
 
-Download [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1) and extract it into an empty directory. If you already have this data, set `ROBOTWIN_DATASET_DIR` and start at preprocessing.
+We exported the clean ALOHA AgileX demonstrations from [hxma/RoboTwin-LeRobot-v3.0](https://huggingface.co/datasets/hxma/RoboTwin-LeRobot-v3.0) as [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1). Extract the archive into an empty directory. If you already have this data, set `ROBOTWIN_DATASET_DIR` and start at preprocessing.
 
 ```bash
 .venv291-robotwin/bin/hf download Mark455/RoboTwin-Clean-LeRobot-v2.1 \
   robotwin_clean_v21.tar SHA256SUMS --repo-type dataset --local-dir data/downloads \
-  --revision 230fa00840bc49eead3fb71147582f652018b076
+  --revision a27f42a8d9f0d3359b96602ebc1348b8dc956c72
 export ROBOTWIN_DATASET_DIR="$PWD/data/robotwin"
 (cd data/downloads && sha256sum -c SHA256SUMS) &&
   mkdir -p "$ROBOTWIN_DATASET_DIR" &&
@@ -215,6 +215,14 @@ BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
   journal={arXiv preprint arXiv:2306.03310},
   year={2023},
   url={https://arxiv.org/abs/2306.03310}
+}
+
+@misc{hxma2026robotwinlerobot,
+  author={{hxma}},
+  title={{RoboTwin-LeRobot-v3.0}},
+  year={2026},
+  publisher={Hugging Face},
+  url={https://huggingface.co/datasets/hxma/RoboTwin-LeRobot-v3.0}
 }
 ```
 
