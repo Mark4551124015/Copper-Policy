@@ -56,7 +56,7 @@ Copper-Policy jointly learns a compact world representation and a robot policy. 
 - [x] [Real-robot policy server](https://github.com/Mark4551124015/Copper-Policy/blob/23d1a9461c55b917546b5c0a92eaae5e857109e5/README.md#-real-robot) (previous release)
 - [x] **Training code**
 - [x] [Model checkpoints](https://huggingface.co/Mark455/Copper-Policy)
-- [x] Training data · [LIBERO](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) · [RoboTwin Clean](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1)
+- [x] Training data · [LIBERO (FastWAM)](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) · [RoboTwin Clean](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1)
 
 ## Setup
 
@@ -160,7 +160,7 @@ Check `train_out/<run-name>/latest_checkpoint.json` for the latest checkpoint pa
 
 ### LIBERO training
 
-Preprocessing automatically downloads all four training suites.
+Preprocessing downloads all four LeRobot v2.1 suites from [yuanty/LIBERO-fastwam](https://huggingface.co/datasets/yuanty/LIBERO-fastwam), released by the FastWAM team under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ```bash
 bash preprocess.sh
@@ -195,6 +195,32 @@ BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
   url={https://arxiv.org/abs/2609.32779}
 }
 ```
+
+If you use this LIBERO dataset, please cite both [Fast-WAM](https://arxiv.org/abs/2603.16666) and the original [LIBERO paper](https://arxiv.org/abs/2306.03310).
+
+<details>
+<summary>LIBERO training data references (BibTeX)</summary>
+
+```bibtex
+@misc{yuan2026fastwam,
+  title={Fast-WAM: Do World Action Models Need Test-time Future Imagination?},
+  author={Tianyuan Yuan and Zibin Dong and Yicheng Liu and Hang Zhao},
+  year={2026},
+  eprint={2603.16666},
+  archivePrefix={arXiv},
+  url={https://arxiv.org/abs/2603.16666}
+}
+
+@article{liu2023libero,
+  title={LIBERO: Benchmarking Knowledge Transfer for Lifelong Robot Learning},
+  author={Liu, Bo and Zhu, Yifeng and Gao, Chongkai and Feng, Yihao and Liu, Qiang and Zhu, Yuke and Stone, Peter},
+  journal={arXiv preprint arXiv:2306.03310},
+  year={2023},
+  url={https://arxiv.org/abs/2306.03310}
+}
+```
+
+</details>
 
 ## 🙏 Acknowledgements
 

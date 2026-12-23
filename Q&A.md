@@ -89,7 +89,7 @@ Use a dedicated, writable directory. The estimates cover default caches only. Al
 
 | Dataset | Preparation | Root variable and default | Cache |
 | --- | --- | --- | ---: |
-| [LIBERO v2.1](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) | `bash preprocess.sh` downloads missing suites | `DATASET_DIR` (`data/libero`) | ~240 GiB |
+| [LIBERO v2.1 (FastWAM)](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) | `bash preprocess.sh` downloads missing v2.1 archives from the repository root | `DATASET_DIR` (`data/libero`) | ~240 GiB |
 | [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1/tree/230fa00840bc49eead3fb71147582f652018b076) | Download the training data or convert from [v3.0](https://huggingface.co/datasets/hxma/RoboTwin-LeRobot-v3.0) | `ROBOTWIN_DATASET_DIR` (`data/robotwin`) | ~559 GiB |
 
 ### How should I organize RoboTwin data?
