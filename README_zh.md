@@ -196,10 +196,8 @@ BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
 }
 ```
 
-使用这套训练数据时，请同时引用 [Fast-WAM](https://arxiv.org/abs/2603.16666) 和原始 [LIBERO](https://arxiv.org/abs/2306.03310) 论文。
-
 <details>
-<summary>LIBERO 训练数据引用（BibTeX）</summary>
+<summary>数据引用</summary>
 
 ```bibtex
 @misc{yuan2026fastwam,

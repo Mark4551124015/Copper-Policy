@@ -196,10 +196,8 @@ BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
 }
 ```
 
-If you use this LIBERO dataset, please cite both [Fast-WAM](https://arxiv.org/abs/2603.16666) and the original [LIBERO paper](https://arxiv.org/abs/2306.03310).
-
 <details>
-<summary>LIBERO training data references (BibTeX)</summary>
+<summary>Dataset references</summary>
 
 ```bibtex
 @misc{yuan2026fastwam,
