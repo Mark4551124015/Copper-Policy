@@ -9,8 +9,7 @@ import torch.nn.functional as F
 
 from .semantic_mot_model import SemanticFastWAM, SemanticMoTConfig
 from .semantic_mot_blocks import build_fastwam_style_joint_mask
-from .compact_control_latent import CompactControlLatent, build_ema_compactor
-from .vjepa_hub import load_vjepa_model
+from .compact_control_latent import CompactControlLatent, build_ema_compactor, update_ema_module
 
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -20,31 +19,22 @@ _IMAGENET_STD = (0.229, 0.224, 0.225)
 _TRAINED_DINO_V2_REGISTERS_LARGE = "facebook/dinov2-with-registers-large"
 
 
-def _build_policy_dino_encoder(model_name_or_path: str) -> nn.Module:
+def _build_trainable_dino_encoder(model_name_or_path: str) -> nn.Module:
     """Construct the trainable DINO backbone without fetching Hub weights.
 
-    RealBot checkpoints contain the fine-tuned DINO parameters. Downloading
-    public pretrained weights before loading such a checkpoint wastes time and
-    makes offline deployment fail. A local model directory remains supported
-    for custom architectures; the released DINOv2-registers-large identifier
-    is built from its fixed public architecture config.
+    COPPER checkpoints include the fine-tuned DINO weights. Use the public
+    architecture config for offline loading or a local directory for custom models.
     """
-    from transformers import AutoConfig, AutoModel, Dinov2WithRegistersConfig
-    from .backbone_presets import VISION_ENCODER_PRESETS, vision_cache_dir, vision_cache_ready
+    from transformers import AutoModel, Dinov2WithRegistersConfig
 
     source = Path(model_name_or_path).expanduser()
     if source.is_dir():
-        if torch.get_default_device().type == "meta":
-            return AutoModel.from_config(AutoConfig.from_pretrained(str(source), local_files_only=True))
-        return AutoModel.from_pretrained(str(source), local_files_only=True, torch_dtype=torch.float32)
-    for name, preset in VISION_ENCODER_PRESETS.items():
-        if model_name_or_path == preset.model_id and vision_cache_ready(name):
-            cache = str(vision_cache_dir(name))
-            if torch.get_default_device().type == "meta":
-                return AutoModel.from_config(AutoConfig.from_pretrained(cache, local_files_only=True))
-            return AutoModel.from_pretrained(
-                cache, local_files_only=True, torch_dtype=torch.float32
-            )
+        model, info = AutoModel.from_pretrained(
+            str(source), local_files_only=True, torch_dtype=torch.float32, output_loading_info=True,
+        )
+        if any(info[key] for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+            raise RuntimeError(f"Incomplete pretrained DINO load from {source}: {info}")
+        return model
     if model_name_or_path != _TRAINED_DINO_V2_REGISTERS_LARGE:
         raise ValueError(
             "Trainable DINO must be a local model directory or "
@@ -70,24 +60,6 @@ def _build_policy_dino_encoder(model_name_or_path: str) -> nn.Module:
         use_swiglu_ffn=False,
     )
     return AutoModel.from_config(config).to(dtype=torch.float32)
-
-
-def _normalize_vjepa_output(output) -> torch.Tensor:
-    if torch.is_tensor(output):
-        seq = output
-    elif hasattr(output, "last_hidden_state") and output.last_hidden_state is not None:
-        seq = output.last_hidden_state
-    elif isinstance(output, (tuple, list)) and output:
-        seq = output[0]
-    else:
-        raise TypeError(f"Unsupported VJEPA output type: {type(output)}")
-    if seq.ndim == 2:
-        seq = seq.unsqueeze(1)
-    elif seq.ndim > 3:
-        seq = seq.reshape(seq.shape[0], -1, seq.shape[-1])
-    if seq.ndim != 3:
-        raise ValueError(f"Expected normalized VJEPA features [B,N,D], got {tuple(seq.shape)}")
-    return seq.float()
 
 
 class AbstractConditionedGridSampler(nn.Module):
@@ -322,60 +294,6 @@ class AbstractConditionedGridSampler(nn.Module):
         return sampled_visual_tokens, coords
 
 
-class FullCurrentSpatialTokenEncoder(nn.Module):
-    """Project all current-frame spatial tokens into video hidden tokens."""
-
-    def __init__(
-        self,
-        *,
-        source_dim: int,
-        hidden_dim: int,
-        num_views: int,
-        per_view_num_spatial_tokens: tuple[int, ...],
-    ):
-        super().__init__()
-        self.source_dim = int(source_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.num_views = int(num_views)
-        self.per_view_num_spatial_tokens = tuple(int(v) for v in per_view_num_spatial_tokens)
-        if len(self.per_view_num_spatial_tokens) != self.num_views:
-            raise ValueError(
-                "per_view_num_spatial_tokens must provide one token count per view, "
-                f"got {len(self.per_view_num_spatial_tokens)} for num_views={self.num_views}"
-            )
-        self.total_spatial_tokens = int(sum(self.per_view_num_spatial_tokens))
-
-        self.spatial_proj = nn.Linear(self.source_dim, self.hidden_dim)
-        self.view_type_embed_for_token = nn.Embedding(self.num_views, self.hidden_dim)
-        nn.init.zeros_(self.view_type_embed_for_token.weight)
-
-    def forward(self, spatial_tokens: torch.Tensor) -> torch.Tensor:
-        if spatial_tokens.ndim != 3:
-            raise ValueError(f"spatial_tokens must be [B,V*N,D], got {tuple(spatial_tokens.shape)}")
-        expected_spatial = self.total_spatial_tokens
-        if spatial_tokens.shape[1] != expected_spatial:
-            raise ValueError(
-                f"spatial_tokens length mismatch: expected {expected_spatial}, got {spatial_tokens.shape[1]}"
-            )
-        if spatial_tokens.shape[-1] != self.source_dim:
-            raise ValueError(
-                f"spatial_tokens dim mismatch: expected {self.source_dim}, got {spatial_tokens.shape[-1]}"
-            )
-
-        batch_size = spatial_tokens.shape[0]
-        encoded_per_view = []
-        offset = 0
-        for view_idx in range(self.num_views):
-            spatial_tokens_per_view = self.per_view_num_spatial_tokens[view_idx]
-            encoded = self.spatial_proj(spatial_tokens[:, offset : offset + spatial_tokens_per_view])
-            encoded = encoded + self.view_type_embed_for_token.weight[view_idx].view(1, 1, -1).to(
-                device=encoded.device, dtype=encoded.dtype
-            )
-            encoded_per_view.append(encoded)
-            offset += spatial_tokens_per_view
-        return torch.cat(encoded_per_view, dim=1)
-
-
 class LearnableCurrentDinoSpatialEncoder(nn.Module):
     """Current-frame DINO encoder with the same architecture and initialization as DINO."""
 
@@ -415,7 +333,12 @@ class LearnableCurrentDinoSpatialEncoder(nn.Module):
                 f"got {self.per_view_grid_sizes}"
             )
 
-        self.model = _build_policy_dino_encoder(self.model_name_or_path)
+        self.model = _build_trainable_dino_encoder(self.model_name_or_path)
+        # NOTE:
+        # HuggingFace DINOv2 uses internal reentrant checkpointing here, which
+        # trips DDP's "mark a variable ready only once" error in our training
+        # setup. Keep the flag for API compatibility, but do not enable
+        # transformer-internal checkpointing on this encoder.
         hidden_size = int(getattr(self.model.config, "hidden_size", 0) or 0)
         if hidden_size <= 0:
             raise ValueError(
@@ -456,8 +379,8 @@ class LearnableCurrentDinoSpatialEncoder(nn.Module):
                 raise ValueError("All view tensors must share the same batch dimension")
 
         if self.legacy_batched_views:
-            # Exact pre-heterogeneous-view path. Besides layout, B*V versus B
-            # changes BF16 attention reductions, so this is needed for legacy
+            # Batch all views together to reproduce the BF16 attention reductions
+            # used when training LIBERO checkpoints.
             stacked = torch.stack(input_pixels, dim=1)
             flat = stacked.reshape(batch_size * self.num_views, 3, stacked.shape[-2], stacked.shape[-1])
             flat = flat.to(device=self.imagenet_mean.device, dtype=self.imagenet_mean.dtype)
@@ -506,92 +429,6 @@ class LearnableCurrentDinoSpatialEncoder(nn.Module):
         return torch.cat(per_view_spatial, dim=1)
 
 
-class FrozenCurrentVJEPASpatialEncoder(nn.Module):
-    """Frozen current-frame V-JEPA encoder using true single-frame forward."""
-
-    def __init__(
-        self,
-        *,
-        model_name_or_path: str,
-        num_views: int,
-        expected_spatial_tokens: int,
-        per_view_grid_sizes: tuple[tuple[int, int], ...],
-        expected_hidden_dim: int,
-    ):
-        super().__init__()
-        self.model_name_or_path = str(model_name_or_path)
-        self.num_views = int(num_views)
-        self.expected_spatial_tokens = int(expected_spatial_tokens)
-        self.expected_hidden_dim = int(expected_hidden_dim)
-        self.per_view_grid_sizes = tuple((int(h), int(w)) for h, w in per_view_grid_sizes)
-        if len(self.per_view_grid_sizes) != self.num_views:
-            raise ValueError(
-                "per_view_grid_sizes must provide one (grid_h, grid_w) pair per view, "
-                f"got {len(self.per_view_grid_sizes)} for num_views={self.num_views}"
-            )
-        self.per_view_spatial_tokens = tuple(grid_h * grid_w for grid_h, grid_w in self.per_view_grid_sizes)
-        if int(sum(self.per_view_spatial_tokens)) != self.expected_spatial_tokens:
-            raise ValueError(
-                "expected_spatial_tokens must match the sum of per-view spatial tokens, "
-                f"got expected_spatial_tokens={self.expected_spatial_tokens} and per_view_spatial_tokens={self.per_view_spatial_tokens}"
-            )
-
-        model, _predictor = load_vjepa_model(self.model_name_or_path)
-        self.model = model.to(dtype=torch.float32).eval()
-        for param in self.model.parameters():
-            param.requires_grad_(False)
-
-        self.hidden_dim = self.expected_hidden_dim
-        self.patch_size = 16
-        self.per_view_target_image_sizes = tuple(
-            (grid_h * self.patch_size, grid_w * self.patch_size)
-            for grid_h, grid_w in self.per_view_grid_sizes
-        )
-
-        mean = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
-        self.register_buffer("imagenet_mean", mean, persistent=True)
-        self.register_buffer("imagenet_std", std, persistent=True)
-
-    def forward(self, input_pixels) -> torch.Tensor:
-        if not isinstance(input_pixels, (list, tuple)):
-            raise ValueError(f"input_pixels must be a list/tuple of per-view tensors, got {type(input_pixels)}")
-        if len(input_pixels) != self.num_views:
-            raise ValueError(f"Expected {self.num_views} views, got {len(input_pixels)}")
-
-        batch_size = input_pixels[0].shape[0]
-        for view in input_pixels:
-            if view.ndim != 4 or view.shape[1] != 3:
-                raise ValueError(f"Each view tensor must be [B,3,H,W], got {tuple(view.shape)}")
-            if view.shape[0] != batch_size:
-                raise ValueError("All view tensors must share the same batch dimension")
-
-        per_view_spatial = []
-        for view_idx, view in enumerate(input_pixels):
-            target_image_size = self.per_view_target_image_sizes[view_idx]
-            x_cur = view.to(device=self.imagenet_mean.device, dtype=self.imagenet_mean.dtype)
-            if tuple(x_cur.shape[-2:]) != target_image_size:
-                x_cur = F.interpolate(x_cur, size=target_image_size, mode="bilinear", align_corners=False, antialias=True)
-            x_cur = x_cur * 0.5 + 0.5
-            x_cur = (x_cur - self.imagenet_mean) / self.imagenet_std
-            video_input = x_cur.unsqueeze(2)
-
-            with torch.inference_mode():
-                out = self.model(video_input)
-            seq = _normalize_vjepa_output(out)
-            expected_tokens = self.per_view_spatial_tokens[view_idx]
-            if seq.shape[1] != expected_tokens:
-                raise ValueError(
-                    f"VJEPA spatial token count mismatch: expected {expected_tokens}, got {seq.shape[1]}"
-                )
-            if seq.shape[-1] != self.hidden_dim:
-                raise ValueError(
-                    f"VJEPA hidden dim mismatch: expected {self.hidden_dim}, got {seq.shape[-1]}"
-                )
-            per_view_spatial.append(seq)
-        return torch.cat(per_view_spatial, dim=1)
-
-
 class CompactSemanticFastWAM(SemanticFastWAM):
     """SemanticFastWAM variant with compact predictive-control latent backbone.
 
@@ -623,83 +460,37 @@ class CompactSemanticFastWAM(SemanticFastWAM):
             dropout=float(cfg.compact_dropout),
             eps=float(cfg.eps),
             norm_output=bool(cfg.compact_norm_output),
-            proj_dim=int(cfg.compact_proj_dim),
-            proj_hidden_mult=int(cfg.compact_proj_hidden_mult),
-            token_layout=str(cfg.compact_token_layout),
-            token_scope=str(cfg.compact_token_scope),
-            use_abs_pos_embed=bool(cfg.compact_use_abs_pos_embed),
-            use_fourier_film_pos=bool(getattr(cfg, "compact_use_fourier_film_pos", False)),
-            fourier_num_bands=int(getattr(cfg, "compact_fourier_num_bands", 8)),
-            fourier_include_local_xy=bool(getattr(cfg, "compact_fourier_include_local_xy", True)),
-            fourier_include_global_xy=bool(getattr(cfg, "compact_fourier_include_global_xy", True)),
-            fourier_include_view_embed=bool(getattr(cfg, "compact_fourier_include_view_embed", True)),
-            fourier_film_init_scale=float(getattr(cfg, "compact_fourier_film_init_scale", 0.0)),
-            conditioning_mode=str(getattr(cfg, "compact_conditioning_mode", "none")),
-            conditioning_dim=getattr(cfg, "compact_conditioning_dim", None),
-            conditioning_use_patch_logit_bias=bool(
-                getattr(cfg, "compact_conditioning_use_patch_logit_bias", False)
-            ),
-            view_rope_layout=str(
-                getattr(cfg, "compact_view_rope_layout", None)
-                or getattr(cfg, "view_rope_layout", "horizontal")
-            ),
+            conditioning_dim=int(cfg.compact_conditioning_dim),
             num_views=self.num_views,
             grid_h=self.grid_h,
             grid_w=self.grid_w,
             per_view_grid_sizes=self.per_view_grid_sizes,
-            spatial_h_tokens=int(cfg.compact_spatial_h_tokens),
-            spatial_v_tokens=int(cfg.compact_spatial_v_tokens),
-            global_tokens=int(cfg.compact_global_tokens),
-            view_global_tokens=getattr(cfg, "compact_view_global_tokens", None),
-            spatial_view_indices=getattr(cfg, "compact_spatial_view_indices", None),
-            spatial_mode=str(cfg.compact_spatial_mode),
             spatial_band_rows=int(cfg.compact_spatial_band_rows),
             spatial_band_cols=int(cfg.compact_spatial_band_cols),
-            use_attn_spatial_writeback=bool(cfg.compact_use_attn_spatial_writeback),
-            attention_mode=str(cfg.compact_attention_mode),
-            competitive_temperature=float(cfg.compact_competitive_temperature),
-            competitive_eps=float(cfg.compact_competitive_eps),
-            spatial_writeback_hidden_mult=int(cfg.compact_spatial_writeback_hidden_mult),
-            spatial_writeback_init_scale=float(cfg.compact_spatial_writeback_init_scale),
-            spatial_writeback_detach_attn=bool(cfg.compact_spatial_writeback_detach_attn),
-            spatial_moment_mode=str(cfg.compact_spatial_moment_mode),
         )
-        self.compactor_ema = build_ema_compactor(self.compactor) if cfg.enable_compact_future else None
+        self.enable_future_loss = bool(getattr(cfg, "enable_future_loss", cfg.enable_compact_future))
+        self.compactor_ema = build_ema_compactor(self.compactor) if self.enable_future_loss else None
 
         # ---- Projections ----
-        compact_proj_dim = int(cfg.compact_proj_dim)
-        self.effective_compact_dim = compact_proj_dim if compact_proj_dim > 0 else int(cfg.compact_dim)
+        self.effective_compact_dim = int(cfg.compact_dim)
         self.compact_anchor_proj = nn.Linear(self.effective_compact_dim, int(cfg.hidden_dim))
-        self.compact_token_layout = str(cfg.compact_token_layout)
         self.compact_spatial_band_rows = int(cfg.compact_spatial_band_rows)
         self.compact_spatial_band_cols = int(cfg.compact_spatial_band_cols)
-        self.use_abstract_anchor_tokens = bool(getattr(cfg, "use_abstract_anchor_tokens", True))
-        if self.compact_token_layout == "spatial_global":
-            self.compact_hidden_query_embed = nn.Parameter(
-                torch.zeros(1, int(cfg.compact_num_tokens), int(cfg.hidden_dim))
-            )
-            nn.init.normal_(self.compact_hidden_query_embed, std=0.02)
-        else:
-            self.compact_hidden_query_embed = None
+        self.compact_hidden_query_embed = nn.Parameter(
+            torch.zeros(1, int(cfg.compact_num_tokens), int(cfg.hidden_dim))
+        )
+        nn.init.normal_(self.compact_hidden_query_embed, std=0.02)
 
-        self.enable_compact_future = bool(cfg.enable_compact_future)
+        self.enable_compact_future = bool(self.enable_future_loss)
         self.compact_core_tokens = int(cfg.compact_core_tokens)
         self.future_pool_size = int(cfg.future_pool_size)
+        self.compact_future_target_pool_mode = str(cfg.compact_future_target_pool_mode)
         if self.compact_core_tokens > int(cfg.compact_num_tokens):
             raise ValueError(
                 f"compact_core_tokens ({self.compact_core_tokens}) cannot exceed compact_num_tokens ({int(cfg.compact_num_tokens)})"
             )
         self.compact_future_in = nn.Linear(self.effective_compact_dim, int(cfg.hidden_dim))
         self.compact_future_head = nn.Linear(int(cfg.hidden_dim), self.effective_compact_dim)
-
-        self.learnable_compact_vision_encoder = bool(cfg.learnable_compact_vision_encoder)
-        self.compact_dino_model_name_or_path = str(cfg.compact_dino_model_name_or_path)
-        self.current_spatial_mode = str(cfg.current_spatial_mode)
-        self._use_current_spatial_branch = self.current_spatial_mode != "off"
-        if not self.use_abstract_anchor_tokens and not self._use_current_spatial_branch:
-            raise ValueError(
-                "use_abstract_anchor_tokens=False requires current_spatial_mode to provide a non-empty spatial branch."
-            )
         self.grid_sampler_num_tokens = int(cfg.grid_sampler_num_tokens)
         raw_grid_sampler_num_tokens_per_view = getattr(cfg, "grid_sampler_num_tokens_per_view", None)
         self.grid_sampler_num_tokens_per_view = (
@@ -709,104 +500,44 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         self.grid_sampler_global_canvas = bool(getattr(cfg, "grid_sampler_global_canvas", False))
         self.grid_sampler_share_coord_head = bool(getattr(cfg, "grid_sampler_share_coord_head", False))
         self.grid_sampler_coord_embed = bool(cfg.grid_sampler_coord_embed)
-        self.use_runtime_current_vjepa_anchor = bool(getattr(cfg, "use_runtime_current_vjepa_anchor", False))
-        self.vjepa_model_name_or_path = str(
-            getattr(cfg, "vjepa_model_name_or_path", None) or "vjepa2_1_vit_large_384"
-        )
-        self.learnable_spatial_vision_encoder = bool(cfg.learnable_spatial_vision_encoder) and self._use_current_spatial_branch
         self.current_spatial_dino_model_name_or_path = str(cfg.current_spatial_dino_model_name_or_path)
-        self.current_spatial_source_dim = int(self.teacher_dim)
+        self.current_spatial_dino_encoder = LearnableCurrentDinoSpatialEncoder(
+            model_name_or_path=self.current_spatial_dino_model_name_or_path,
+            num_views=int(self.num_views),
+            expected_spatial_tokens=int(self.total_num_spatial_tokens),
+            per_view_grid_sizes=self.per_view_grid_sizes,
+            use_gradient_checkpointing=bool(cfg.use_gradient_checkpointing),
+            legacy_batched_views=bool(getattr(cfg, "legacy_batched_view_dino_encoder", False)),
+        )
+        self.current_spatial_source_dim = int(self.current_spatial_dino_encoder.hidden_dim)
 
-        if self.use_runtime_current_vjepa_anchor:
-            if str(cfg.compact_encoder_type).lower() != "vjepa":
+        if self.grid_sampler_num_tokens <= 0:
+            raise ValueError(
+                f"grid_sampler_num_tokens must be positive, got {self.grid_sampler_num_tokens}"
+            )
+        if self.grid_sampler_num_tokens_per_view is not None:
+            if len(self.grid_sampler_num_tokens_per_view) != int(self.num_views):
                 raise ValueError(
-                    "runtime VJEPA anchor/teacher requires compact_encoder_type='vjepa', "
-                    f"got {cfg.compact_encoder_type!r}"
+                    "grid_sampler_num_tokens_per_view must align with num_views: "
+                    f"got {self.grid_sampler_num_tokens_per_view} for num_views={self.num_views}"
                 )
-            self.vjepa_encoder = FrozenCurrentVJEPASpatialEncoder(
-                model_name_or_path=self.vjepa_model_name_or_path,
-                num_views=int(self.num_views),
-                expected_spatial_tokens=int(self.total_num_spatial_tokens),
-                per_view_grid_sizes=self.per_view_grid_sizes,
-                expected_hidden_dim=int(self.teacher_dim),
-            )
-        else:
-            self.vjepa_encoder = None
-
-        if self.learnable_compact_vision_encoder:
-            if str(cfg.compact_encoder_type).lower() != "dino":
+            if any(v <= 0 for v in self.grid_sampler_num_tokens_per_view):
                 raise ValueError(
-                    f"learnable_compact_vision_encoder currently supports compact_encoder_type='dino' only, got {cfg.compact_encoder_type!r}"
+                    "grid_sampler_num_tokens_per_view must contain only positive values, "
+                    f"got {self.grid_sampler_num_tokens_per_view}"
                 )
-            if not self.compact_dino_model_name_or_path:
-                raise ValueError("compact_dino_model_name_or_path must be set when learnable_compact_vision_encoder=True")
-            self.compact_dino_encoder = LearnableCurrentDinoSpatialEncoder(
-                model_name_or_path=self.compact_dino_model_name_or_path,
-                num_views=int(self.num_views),
-                expected_spatial_tokens=int(self.total_num_spatial_tokens),
-                per_view_grid_sizes=self.per_view_grid_sizes,
-                expected_hidden_dim=int(self.teacher_dim),
-                use_gradient_checkpointing=bool(cfg.use_gradient_checkpointing),
-            )
-        else:
-            self.compact_dino_encoder = None
-
-        if self.learnable_spatial_vision_encoder:
-            if not self.current_spatial_dino_model_name_or_path:
-                raise ValueError("current_spatial_dino_model_name_or_path must be set when learnable_spatial_vision_encoder=True")
-            self.current_spatial_dino_encoder = LearnableCurrentDinoSpatialEncoder(
-                model_name_or_path=self.current_spatial_dino_model_name_or_path,
-                num_views=int(self.num_views),
-                expected_spatial_tokens=int(self.total_num_spatial_tokens),
-                per_view_grid_sizes=self.per_view_grid_sizes,
-                use_gradient_checkpointing=bool(cfg.use_gradient_checkpointing),
-                legacy_batched_views=bool(getattr(cfg, "legacy_batched_view_dino_encoder", False)),
-            )
-            self.current_spatial_source_dim = int(self.current_spatial_dino_encoder.hidden_dim)
-        else:
-            self.current_spatial_dino_encoder = None
-
-        if self.current_spatial_mode == "sampled":
-            if self.grid_sampler_num_tokens <= 0:
-                raise ValueError(
-                    f"grid_sampler_num_tokens must be positive, got {self.grid_sampler_num_tokens}"
-                )
-            if self.grid_sampler_num_tokens_per_view is not None:
-                if len(self.grid_sampler_num_tokens_per_view) != int(self.num_views):
-                    raise ValueError(
-                        "grid_sampler_num_tokens_per_view must align with num_views: "
-                        f"got {self.grid_sampler_num_tokens_per_view} for num_views={self.num_views}"
-                    )
-                if any(v <= 0 for v in self.grid_sampler_num_tokens_per_view):
-                    raise ValueError(
-                        "grid_sampler_num_tokens_per_view must contain only positive values, "
-                        f"got {self.grid_sampler_num_tokens_per_view}"
-                    )
-            self.abstract_grid_sampler = AbstractConditionedGridSampler(
-                source_dim=int(self.current_spatial_source_dim),
-                hidden_dim=int(cfg.hidden_dim),
-                num_views=int(self.num_views),
-                num_tokens=self.grid_sampler_num_tokens,
-                num_tokens_per_view=self.grid_sampler_num_tokens_per_view,
-                per_view_grid_sizes=self.per_view_grid_sizes,
-                view_rope_layout=self.view_rope_layout,
-                global_canvas=self.grid_sampler_global_canvas,
-                share_coord_head=self.grid_sampler_share_coord_head,
-                coord_embed=self.grid_sampler_coord_embed,
-            )
-        else:
-            self.abstract_grid_sampler = None
-
-        if self.current_spatial_mode == "full":
-            self.full_spatial_token_encoder = FullCurrentSpatialTokenEncoder(
-                source_dim=int(self.current_spatial_source_dim),
-                hidden_dim=int(cfg.hidden_dim),
-                num_views=int(self.num_views),
-                per_view_num_spatial_tokens=self.per_view_spatial_tokens,
-            )
-        else:
-            self.full_spatial_token_encoder = None
-
+        self.abstract_grid_sampler = AbstractConditionedGridSampler(
+            source_dim=int(self.current_spatial_source_dim),
+            hidden_dim=int(cfg.hidden_dim),
+            num_views=int(self.num_views),
+            num_tokens=self.grid_sampler_num_tokens,
+            num_tokens_per_view=self.grid_sampler_num_tokens_per_view,
+            per_view_grid_sizes=self.per_view_grid_sizes,
+            view_rope_layout=self.view_rope_layout,
+            global_canvas=self.grid_sampler_global_canvas,
+            share_coord_head=self.grid_sampler_share_coord_head,
+            coord_embed=self.grid_sampler_coord_embed,
+        )
         # Remove parent-class modules that are unused in the compact path.
         for attr in (
             "frozen_anchor_proj",
@@ -831,8 +562,33 @@ class CompactSemanticFastWAM(SemanticFastWAM):
     def _fp32_parameter_paths(self) -> tuple[str, ...]:
         return super()._fp32_parameter_paths()
 
+    def video_parameter_ids(self) -> set[int]:
+        modules = [
+            self.compactor,
+            self.compact_anchor_proj,
+            self.mot.experts["video"],
+        ]
 
+        return {
+            id(param)
+            for module in modules
+            for param in module.parameters()
+            if param.requires_grad
+        }
 
+    @torch.no_grad()
+    def update_compactor_ema(self, decay: Optional[float] = None):
+        if self.compactor_ema is None:
+            return
+        if decay is None:
+            decay = float(self.config.compact_ema_decay)
+        update_ema_module(self.compactor_ema, self.compactor, float(decay))
+
+    @torch.no_grad()
+    def reset_compactor_ema_from_compactor(self):
+        if self.compactor_ema is None:
+            return
+        self.compactor_ema.load_state_dict(self.compactor.state_dict(), strict=True)
 
     # ------------------------------------------------------------------
     # Encoder token packing
@@ -875,37 +631,6 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         output = y.to(dtype=runtime_out_dtype)
         self._profile_cuda_end("extra_dino_ms", event)
         return output
-
-    def _forward_current_vjepa_encoder_fp32(self, input_pixels) -> torch.Tensor:
-        if self.vjepa_encoder is None:
-            raise RuntimeError("vjepa_encoder is not initialized")
-        runtime_out_dtype = self._runtime_compute_dtype(input_pixels[0].device, input_pixels[0].dtype)
-        if not self._use_custom_fp32_precision():
-            return self.vjepa_encoder(input_pixels).to(dtype=runtime_out_dtype)
-        target_dtype = self._module_compute_dtype(self.vjepa_encoder, fallback=torch.float32)
-        with torch.autocast(device_type=self._autocast_device_type(input_pixels[0].device), enabled=False):
-            encoder_views = [view.to(device=view.device, dtype=target_dtype) for view in input_pixels]
-            y = self.vjepa_encoder(encoder_views)
-        return y.to(dtype=runtime_out_dtype)
-
-
-
-    def _build_compact_encoder_source(self, input_pixels, anchor_dino_spatial: torch.Tensor) -> torch.Tensor:
-        if self.compact_dino_encoder is not None:
-            runtime_out_dtype = self._runtime_compute_dtype(input_pixels[0].device, input_pixels[0].dtype)
-            if not self._use_custom_fp32_precision():
-                return self.compact_dino_encoder(input_pixels).to(dtype=runtime_out_dtype)
-            target_dtype = self._module_compute_dtype(self.compact_dino_encoder, fallback=torch.float32)
-            with torch.autocast(device_type=self._autocast_device_type(input_pixels[0].device), enabled=False):
-                encoder_views = [view.to(device=view.device, dtype=target_dtype) for view in input_pixels]
-                y = self.compact_dino_encoder(encoder_views)
-            return y.to(dtype=runtime_out_dtype)
-        return self._normalize_compact_anchor_spatial(anchor_dino_spatial)
-
-    def _build_current_spatial_source(self, input_pixels, anchor_dino_spatial: torch.Tensor) -> torch.Tensor:
-        if self.current_spatial_dino_encoder is not None:
-            return self._forward_current_dino_encoder_fp32(input_pixels)
-        return self._normalize_compact_anchor_spatial(anchor_dino_spatial)
 
     def _forward_compactor_fp32(
         self,
@@ -951,13 +676,8 @@ class CompactSemanticFastWAM(SemanticFastWAM):
     # ------------------------------------------------------------------
 
     def _build_compact_anchor_freqs(self, num_tokens: int, device: torch.device) -> torch.Tensor:
-        if self.compact_token_layout == "spatial_global":
-            row_ids, col_ids = self._build_spatial_global_compact_coords(num_tokens, device)
-            frame_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
-            return self._video_rope_from_coords(frame_ids, row_ids, col_ids).to(device=device)
+        row_ids, col_ids = self._build_spatial_global_compact_coords(num_tokens, device)
         frame_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
-        row_ids = torch.arange(num_tokens, device=device, dtype=torch.long)
-        col_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
         return self._video_rope_from_coords(frame_ids, row_ids, col_ids).to(device=device)
 
     def _build_current_spatial_ordered_freqs(self, num_tokens: int, device: torch.device) -> torch.Tensor:
@@ -965,21 +685,6 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         row_ids = torch.arange(num_tokens, device=device, dtype=torch.long)
         col_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
         return self._video_rope_from_coords(frame_ids, row_ids, col_ids).to(device=device)
-
-    def _build_full_current_spatial_freqs(self, device: torch.device) -> torch.Tensor:
-        frame_chunks = []
-        row_chunks = []
-        col_chunks = []
-        for view_idx in range(self.num_views):
-            rows, cols = self._spatial_coord_ids_for_view(view_idx, device)
-            frame_chunks.append(torch.zeros(self.per_view_spatial_tokens[view_idx], device=device, dtype=torch.long))
-            row_chunks.append(rows)
-            col_chunks.append(cols)
-        return self._video_rope_from_coords(
-            torch.cat(frame_chunks, dim=0),
-            torch.cat(row_chunks, dim=0),
-            torch.cat(col_chunks, dim=0),
-        ).to(device=device)
 
     def _build_current_anchor_freqs(
         self,
@@ -992,10 +697,7 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         if int(abstract_anchor_len) > 0:
             chunks.append(self._build_compact_anchor_freqs(int(abstract_anchor_len), device))
         if int(current_spatial_len) > 0:
-            if self.current_spatial_mode == "full" and int(current_spatial_len) == self.total_num_spatial_tokens:
-                chunks.append(self._build_full_current_spatial_freqs(device))
-            else:
-                chunks.append(self._build_current_spatial_ordered_freqs(int(current_spatial_len), device))
+            chunks.append(self._build_current_spatial_ordered_freqs(int(current_spatial_len), device))
         if not chunks:
             return self._build_compact_anchor_freqs(0, device)
         return torch.cat(chunks, dim=0)
@@ -1007,21 +709,6 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         device: torch.device,
         future_frame_offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self.compact_token_layout == "spatial_global":
-            if future_frame_offsets is not None:
-                base_ids = future_frame_offsets.to(device=device, dtype=torch.long)
-                if base_ids.ndim > 1:
-                    base_ids = base_ids[0]
-            else:
-                base_ids = (
-                    torch.arange(1, future_steps + 1, device=device, dtype=torch.long) * self.action_per_frame
-                )
-            row_ids_step, col_ids_step = self._build_spatial_global_compact_coords(tokens_per_step, device)
-            frame_ids = base_ids.repeat_interleave(tokens_per_step)
-            row_ids = row_ids_step.repeat(future_steps)
-            col_ids = col_ids_step.repeat(future_steps)
-            return self._video_rope_from_coords(frame_ids, row_ids, col_ids).to(device=device)
-        total = future_steps * tokens_per_step
         if future_frame_offsets is not None:
             base_ids = future_frame_offsets.to(device=device, dtype=torch.long)
             if base_ids.ndim > 1:
@@ -1030,9 +717,10 @@ class CompactSemanticFastWAM(SemanticFastWAM):
             base_ids = (
                 torch.arange(1, future_steps + 1, device=device, dtype=torch.long) * self.action_per_frame
             )
+        row_ids_step, col_ids_step = self._build_spatial_global_compact_coords(tokens_per_step, device)
         frame_ids = base_ids.repeat_interleave(tokens_per_step)
-        row_ids = torch.arange(tokens_per_step, device=device, dtype=torch.long).repeat(future_steps)
-        col_ids = torch.zeros(total, device=device, dtype=torch.long)
+        row_ids = row_ids_step.repeat(future_steps)
+        col_ids = col_ids_step.repeat(future_steps)
         return self._video_rope_from_coords(frame_ids, row_ids, col_ids).to(device=device)
 
     # ------------------------------------------------------------------
@@ -1044,17 +732,24 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         num_tokens: int,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.compact_token_layout != "spatial_global":
-            raise RuntimeError("_build_spatial_global_compact_coords is only valid for spatial_global layout")
-        type_ids = self.compactor.layout_query_type_ids[:num_tokens].to(device=device)
-        slot_ids = self.compactor.layout_query_slot_ids[:num_tokens].to(device=device)
-        view_ids = self.compactor.layout_query_view_ids[:num_tokens].to(device=device)
-        row_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
-        col_ids = torch.zeros(num_tokens, device=device, dtype=torch.long)
+        # Layout IDs are fixed buffers. Cache coordinates and invalidate on
+        # in-place buffer changes (including checkpoint loads).
+        buffers = (self.compactor.layout_query_type_ids, self.compactor.layout_query_slot_ids,
+                   self.compactor.layout_query_view_ids)
+        can_cache = not any(value.is_inference() for value in buffers)
+        key = (num_tokens, str(device), *(value._version if can_cache else None for value in buffers))
+        cache = getattr(self, "_compact_coords_cache", None)
+        if cache is None:
+            cache = self._compact_coords_cache = {}
+        if can_cache and key in cache:
+            return cache[key]
+        type_ids, slot_ids, view_ids = [value[:num_tokens].detach().cpu().tolist() for value in buffers]
+        row_ids = [0] * num_tokens
+        col_ids = [0] * num_tokens
         for token_idx in range(num_tokens):
-            view_idx = int(view_ids[token_idx].item())
-            slot_idx = int(slot_ids[token_idx].item())
-            type_id = int(type_ids[token_idx].item())
+            view_idx = int(view_ids[token_idx])
+            slot_idx = int(slot_ids[token_idx])
+            type_id = int(type_ids[token_idx])
             if view_idx < 0:
                 if type_id == 0:
                     row_ids[token_idx] = min(slot_idx * self.compact_spatial_band_rows, self.virtual_grid_h - 1)
@@ -1077,19 +772,21 @@ class CompactSemanticFastWAM(SemanticFastWAM):
             else:
                 row_ids[token_idx] = row0 + min(slot_idx, grid_h - 1)
                 col_ids[token_idx] = col0
-        return row_ids, col_ids
+        result = (torch.tensor(row_ids, device=device, dtype=torch.long),
+                  torch.tensor(col_ids, device=device, dtype=torch.long))
+        if can_cache:
+            if len(cache) >= 8:
+                cache.clear()
+            cache[key] = result
+        return result
 
     def _apply_compact_hidden_query_embed(self, tokens: torch.Tensor) -> torch.Tensor:
-        if self.compact_hidden_query_embed is None or tokens.shape[-2] <= 0:
+        if tokens.shape[-2] <= 0:
             return tokens
         hidden = self.compact_hidden_query_embed[:, : tokens.shape[-2], :].to(
             device=tokens.device,
             dtype=tokens.dtype,
         )
-        global_prefix = int(self.config.compact_global_tokens) if self.compact_token_layout == "spatial_global" else 0
-        if global_prefix > 0:
-            hidden = hidden.clone()
-            hidden[:, :global_prefix, :] = 0
         if tokens.ndim == 3:
             return tokens + hidden
         if tokens.ndim == 4:
@@ -1107,7 +804,7 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         compact_context_mask: Optional[torch.Tensor] = None,
     ):
         del anchor_dino_cls, anchor_dino_registers
-        z_now = None
+        # Preserve the placeholder allocation before the compactor runs.
         batch_size = input_pixels[0].shape[0]
         runtime_dtype = self._runtime_compute_dtype(input_pixels[0].device, input_pixels[0].dtype)
         abstract_anchor_tokens = torch.empty(
@@ -1117,39 +814,28 @@ class CompactSemanticFastWAM(SemanticFastWAM):
             device=input_pixels[0].device,
             dtype=runtime_dtype,
         )
-        abstract_anchor_len = 0
-        anchor_spatial_source = anchor_dino_spatial
-        if self.vjepa_encoder is not None and self.use_runtime_current_vjepa_anchor:
-            anchor_spatial_source = self._forward_current_vjepa_encoder_fp32(input_pixels)
-        if self.use_abstract_anchor_tokens:
-            compact_encoder_tokens = self._build_compact_encoder_source(input_pixels, anchor_spatial_source)
-            now_tokens_raw = self._pack_spatial_tokens(compact_encoder_tokens)
-            compactor_fn = getattr(self, "_compactor_infer_fn", self.compactor)
-            compactor_event = self._profile_cuda_start("compactor_ms", input_pixels[0].device)
-            z_now = self._forward_compactor_fp32(
-                compactor_fn,
-                now_tokens_raw,
-                conditioning_context=compact_context,
-                conditioning_mask=compact_context_mask,
-            )
-            self._profile_cuda_end("compactor_ms", compactor_event)
-            # A compiled compactor may return CUDA-Graph-owned inference
-            # storage.  The following projection/prefill path is eager, so
-            # materialize only that exceptional tensor representation.
-            if z_now.is_inference():
-                z_now = z_now.detach().clone()
-            abstract_anchor_tokens = self._forward_module_fp32(self.compact_anchor_proj, z_now)
-            abstract_anchor_tokens = self._apply_compact_hidden_query_embed(abstract_anchor_tokens)
-            abstract_anchor_len = int(abstract_anchor_tokens.shape[1])
+        compact_encoder_tokens = self._normalize_compact_anchor_spatial(anchor_dino_spatial)
+        now_tokens_raw = self._pack_spatial_tokens(compact_encoder_tokens)
+        compactor_fn = getattr(self, "_compactor_infer_fn", self.compactor)
+        compactor_event = self._profile_cuda_start("compactor_ms", input_pixels[0].device)
+        z_now = self._forward_compactor_fp32(
+            compactor_fn,
+            now_tokens_raw,
+            conditioning_context=compact_context,
+            conditioning_mask=compact_context_mask,
+        )
+        self._profile_cuda_end("compactor_ms", compactor_event)
+        # A compiled compactor may return CUDA-Graph-owned inference
+        # storage.  The following projection/prefill path is eager, so
+        # materialize only that exceptional tensor representation.
+        if z_now.is_inference():
+            z_now = z_now.detach().clone()
+        abstract_anchor_tokens = self._forward_module_fp32(self.compact_anchor_proj, z_now)
+        abstract_anchor_tokens = self._apply_compact_hidden_query_embed(abstract_anchor_tokens)
+        abstract_anchor_len = int(abstract_anchor_tokens.shape[1])
 
-        if self.abstract_grid_sampler is not None or self.full_spatial_token_encoder is not None:
-            current_spatial_tokens = self._build_current_spatial_source(input_pixels, anchor_spatial_source)
-            if self.abstract_grid_sampler is not None:
-                current_spatial_branch, _coords = self.abstract_grid_sampler(current_spatial_tokens)
-            else:
-                current_spatial_branch = self.full_spatial_token_encoder(current_spatial_tokens)
-        else:
-            current_spatial_branch = abstract_anchor_tokens[:, 0:0, :]
+        current_spatial_tokens = self._forward_current_dino_encoder_fp32(input_pixels)
+        current_spatial_branch, _coords = self.abstract_grid_sampler(current_spatial_tokens)
         current_spatial_len = int(current_spatial_branch.shape[1])
 
         if current_spatial_branch.shape[-1] != abstract_anchor_tokens.shape[-1]:
@@ -1188,18 +874,376 @@ class CompactSemanticFastWAM(SemanticFastWAM):
         pred = self._forward_module_fp32(self.compact_future_head, future_out)
         return pred.view(batch_size, future_steps, K_core, self.effective_compact_dim)
 
+    def _pool_temporal_tensor(
+        self,
+        x: torch.Tensor,
+        valid_mask: Optional[torch.Tensor],
+        mode: str,
+    ) -> torch.Tensor:
+        if x.ndim < 3:
+            raise ValueError(f"Expected pooled tensor source with shape [B,T,...], got {tuple(x.shape)}")
+        if valid_mask is None:
+            if mode == "mean":
+                return x.mean(dim=1)
+            if mode == "max":
+                return x.max(dim=1).values
+            if mode == "min":
+                return x.min(dim=1).values
+            if mode == "last":
+                return x[:, -1]
+            raise ValueError(f"Unsupported pool mode: {mode}")
 
+        if valid_mask.ndim != 2 or valid_mask.shape != x.shape[:2]:
+            raise ValueError(
+                f"valid_mask must match [B,T] of pooled tensor source, got mask={tuple(valid_mask.shape)} vs x={tuple(x.shape)}"
+            )
 
+        valid = valid_mask
+        while valid.ndim < x.ndim:
+            valid = valid.unsqueeze(-1)
+
+        if mode == "mean":
+            valid_f = valid.to(dtype=x.dtype)
+            denom = valid_f.sum(dim=1).clamp(min=1.0)
+            return (x * valid_f).sum(dim=1) / denom
+
+        if mode == "last":
+            batch_size, steps = valid_mask.shape
+            last_index = torch.full((batch_size,), steps - 1, device=valid_mask.device, dtype=torch.long)
+            for step_idx in range(steps):
+                step_valid = valid_mask[:, step_idx]
+                last_index = torch.where(step_valid, torch.full_like(last_index, step_idx), last_index)
+            gather_index = last_index.view(batch_size, 1, *([1] * (x.ndim - 2))).expand(batch_size, 1, *x.shape[2:])
+            return torch.gather(x, dim=1, index=gather_index).squeeze(1)
+
+        raise ValueError(f"Unsupported pool mode: {mode}")
+
+    def _prepare_compact_future_targets(
+        self,
+        dino_spatial: Optional[torch.Tensor],
+        teacher_is_pad: Optional[torch.Tensor],
+        teacher_frame_offsets: Optional[torch.Tensor],
+        compact_context: Optional[torch.Tensor],
+        compact_context_mask: Optional[torch.Tensor],
+        *,
+        device: torch.device,
+        flow_dtype: torch.dtype,
+        batch_size: int,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        future_raw = self._normalize_teacher(dino_spatial, self.teacher_dim)
+        if future_raw is None:
+            return None, None, None
+
+        raw_steps = int(future_raw.shape[1])
+        pool_size = int(self.future_pool_size)
+        if raw_steps % pool_size != 0:
+            raise ValueError(f"Cannot pool {raw_steps} future steps with future_pool_size={pool_size}")
+        groups = raw_steps // pool_size
+
+        valid_mask = None
+        if teacher_is_pad is not None:
+            if teacher_is_pad.ndim == 1:
+                teacher_is_pad = teacher_is_pad.unsqueeze(0)
+            if teacher_is_pad.ndim != 2 or teacher_is_pad.shape[0] != batch_size or teacher_is_pad.shape[1] != raw_steps:
+                raise ValueError(
+                    "teacher_is_pad must match raw compact future targets before pooling: "
+                    f"teacher_is_pad={tuple(teacher_is_pad.shape)}, raw_steps={raw_steps}, batch_size={batch_size}"
+                )
+            valid_mask = ~teacher_is_pad.to(dtype=torch.bool)
+
+        pooled_valid = None
+        if valid_mask is not None:
+            pooled_valid = valid_mask.reshape(batch_size, groups, pool_size).any(dim=-1).to(device=device)
+
+        pooled_offsets = None
+        if teacher_frame_offsets is not None:
+            if teacher_frame_offsets.ndim == 1:
+                teacher_frame_offsets = teacher_frame_offsets.unsqueeze(0)
+            if teacher_frame_offsets.ndim != 2 or teacher_frame_offsets.shape[0] != batch_size or teacher_frame_offsets.shape[1] != raw_steps:
+                raise ValueError(
+                    "teacher_frame_offsets must match raw compact future targets before pooling: "
+                    f"teacher_frame_offsets={tuple(teacher_frame_offsets.shape)}, raw_steps={raw_steps}, batch_size={batch_size}"
+                )
+            pooled_offsets = teacher_frame_offsets.reshape(batch_size, groups, pool_size)[:, :, -1].contiguous().to(device=device)
+
+        pooled_targets = []
+        raw_chunk = None
+        chunk_valid = None
+        pooled_raw = None
+        z_chunk = None
+        try:
+            for group_idx in range(groups):
+                start = group_idx * pool_size
+                end = start + pool_size
+                chunk_valid = None if valid_mask is None else valid_mask[:, start:end].to(device=device)
+                raw_chunk = future_raw[:, start:end].to(device=device, dtype=flow_dtype)
+                raw_chunk = self._normalize_dino_spatial(raw_chunk)
+
+                with torch.no_grad():
+                    pooled_raw = self._pool_temporal_tensor(raw_chunk, chunk_valid, self.compact_future_target_pool_mode)
+                    z_chunk = self._forward_compactor_fp32(
+                        self.compactor_ema,
+                        pooled_raw,
+                        conditioning_context=compact_context,
+                        conditioning_mask=compact_context_mask,
+                    )
+                    z_chunk = z_chunk[:, : self.compact_core_tokens]
+
+                pooled_targets.append(z_chunk)
+
+                raw_chunk = None
+                chunk_valid = None
+                pooled_raw = None
+                z_chunk = None
+
+            return torch.stack(pooled_targets, dim=1), pooled_valid, pooled_offsets
+        finally:
+            del future_raw, raw_chunk, chunk_valid, pooled_raw, z_chunk
 
     # ------------------------------------------------------------------
-    # Regularization
+    # Training loss (override)
     # ------------------------------------------------------------------
 
+    def training_loss(
+        self,
+        input_pixels,
+        anchor_dino_cls: torch.Tensor,
+        anchor_dino_spatial: torch.Tensor,
+        actions: torch.Tensor,
+        anchor_dino_registers: Optional[torch.Tensor] = None,
+        dino_spatial: Optional[torch.Tensor] = None,
+        dino_dense: Optional[torch.Tensor] = None,
+        dino_cls: Optional[torch.Tensor] = None,
+        actions_mask: Optional[torch.Tensor] = None,
+        action_is_pad: Optional[torch.Tensor] = None,
+        teacher_is_pad: Optional[torch.Tensor] = None,
+        teacher_frame_offsets: Optional[torch.Tensor] = None,
+        context: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
+        proprio: Optional[torch.Tensor] = None,
+    ):
+        del dino_dense, dino_cls
+        input_pixels = self._normalize_pixels(input_pixels)
+        device = input_pixels[0].device
+        dtype = self._runtime_compute_dtype(device, input_pixels[0].dtype)
+        flow_dtype = torch.float32
+        batch_size = input_pixels[0].shape[0]
 
+        anchor_tokens, anchor_meta, z_now, abstract_anchor_tokens = self._build_anchor_tokens(
+            input_pixels,
+            anchor_dino_cls=anchor_dino_cls.to(device=device, dtype=flow_dtype),
+            anchor_dino_registers=(
+                anchor_dino_registers.to(device=device, dtype=flow_dtype)
+                if anchor_dino_registers is not None
+                else None
+            ),
+            anchor_dino_spatial=anchor_dino_spatial.to(device=device, dtype=flow_dtype),
+            compact_context=context,
+            compact_context_mask=context_mask,
+        )
+        anchor_len = int(anchor_meta["anchor_total"])
+        abstract_anchor_len = int(anchor_meta["abstract_anchor_len"])
+        current_spatial_len = int(anchor_meta["current_spatial_len"])
+        K_core = int(self.compact_core_tokens)
 
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
+        video_ctx, action_ctx, video_cross_attn_mask, action_cross_attn_mask = self._normalize_context(
+            context, context_mask, device, dtype, proprio=proprio,
+        )
 
+        action_clean = self._normalize_action_chunk(actions).to(device=device, dtype=flow_dtype)
+        horizon = action_clean.shape[1]
+        action_valid = self._normalize_action_mask(action_is_pad, batch_size, horizon, device)
+        action_feature_valid = self._normalize_action_feature_mask(
+            actions_mask, batch_size=batch_size, horizon=horizon,
+            action_dim=action_clean.shape[-1], device=device,
+        )
+        action_feature_valid = action_feature_valid & self._expand_action_channel_mask(batch_size, horizon, device)
+        action_input_valid = action_feature_valid & action_valid.unsqueeze(-1)
+        action_channel_mask_f = self._expand_action_channel_mask(batch_size, horizon, device).to(dtype=flow_dtype)
+        action_clean = action_clean * action_channel_mask_f
+
+        future_steps = self.future_blocks
+        teacher_valid = None
+        pooled_teacher_frame_offsets = None
+
+        t_action = self.flow.sample_training_t(batch_size, device=device, dtype=flow_dtype)
+        rtc_delays, rtc_prefix_mask = self._sample_rtc_training_prefix(
+            batch_size=batch_size,
+            horizon=horizon,
+            device=device,
+        )
+        action_timestep = t_action.unsqueeze(1).expand(-1, horizon).clone()
+        # This scheduler uses t=0 for a clean sample and t=T for pure noise.
+        action_timestep.masked_fill_(rtc_prefix_mask, 0.0)
+        action_noise = torch.randn_like(action_clean) * action_channel_mask_f
+        action_noisy = self.flow.add_noise(action_clean, action_noise, action_timestep) * action_channel_mask_f
+        action_target = self.flow.target(action_clean, action_noise) * action_channel_mask_f
+        action_input_valid = action_input_valid & (~rtc_prefix_mask).unsqueeze(-1)
+        action_tokens = self._build_action_tokens(action_noisy, proprio=proprio)
+
+        compact_future_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        compact_var_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        compact_cov_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        future_video_len = 0
+        future_noisy_local = None
+        z_future_target = None
+
+        if self.enable_compact_future and dino_spatial is not None and K_core > 0:
+            t_semantic = self.flow.sample_training_t(batch_size, device=device, dtype=flow_dtype)
+            z_future_target, teacher_valid, pooled_teacher_frame_offsets = self._prepare_compact_future_targets(
+                dino_spatial,
+                teacher_is_pad,
+                teacher_frame_offsets,
+                        compact_context=context,
+                compact_context_mask=context_mask,
+                device=device,
+                flow_dtype=flow_dtype,
+                batch_size=batch_size,
+            )
+            if z_future_target is None:
+                raise ValueError("enable_compact_future=True but no future teacher source is available")
+            future_steps = int(z_future_target.shape[1])
+
+            future_noise = torch.randn_like(z_future_target)
+            future_noisy = self.flow.add_noise(z_future_target, future_noise, t_semantic)
+            future_flow_target = self.flow.target(z_future_target, future_noise)
+
+            future_noisy_local = future_noisy
+            future_video_tokens = self._build_future_video_tokens(future_noisy)
+            future_video_len = future_video_tokens.shape[1]
+            dino_spatial = None
+            teacher_is_pad = None
+            teacher_frame_offsets = None
+        else:
+            future_video_tokens = None
+            t_semantic = torch.zeros(batch_size, device=device, dtype=flow_dtype)
+
+        current_anchor_freqs = self._build_current_anchor_freqs(
+            abstract_anchor_len=abstract_anchor_len,
+            current_spatial_len=current_spatial_len,
+            device=device,
+        )
+        if future_video_tokens is None:
+            video_tokens = anchor_tokens
+            video_freqs = current_anchor_freqs
+        else:
+            video_tokens = torch.cat([anchor_tokens, future_video_tokens], dim=1)
+            future_freqs = self._build_compact_future_freqs(
+                future_steps, K_core, device,
+                future_frame_offsets=pooled_teacher_frame_offsets,
+            )
+            video_freqs = torch.cat([current_anchor_freqs, future_freqs], dim=0)
+
+        action_prefix_len = self._action_proprio_prefix_len()
+        action_freqs = self._build_action_freqs(action_tokens.shape[1], device, action_prefix_len=action_prefix_len)
+        self_mask = build_fastwam_style_joint_mask(
+            batch_size,
+            anchor_len,
+            future_video_len,
+            action_tokens.shape[1],
+            device,
+            abstract_anchor_len=abstract_anchor_len,
+            current_spatial_len=current_spatial_len,
+            action_prefix_len=action_prefix_len,
+            action_attends_future_video=self.config.action_attends_future_video,
+            future_video_attends_current_spatial=self.config.future_video_attends_current_spatial,
+        )
+
+        video_tmod = self._video_token_time_mod(t_semantic, anchor_len=anchor_len, future_video_len=future_video_len)
+        action_tmod = self._action_token_time_mod(
+            action_timestep,
+            action_body_len=horizon,
+            action_prefix_len=action_prefix_len,
+        )
+
+        outputs = self.mot(
+            expert_tokens={"video": video_tokens, "action": action_tokens},
+            expert_time_mod={"video": video_tmod, "action": action_tmod},
+            self_attn_mask=self_mask,
+            expert_freqs={"video": video_freqs, "action": action_freqs},
+            expert_context={"video": video_ctx, "action": action_ctx},
+            expert_context_mask={"video": video_cross_attn_mask, "action": action_cross_attn_mask},
+        )
+
+        action_pred = self._forward_module_fp32(self.action_head, outputs["action"][:, action_prefix_len:])
+        action_loss_per_dim = (action_pred - action_target).pow(2)
+        action_loss_mask_f = action_input_valid.to(dtype=action_loss_per_dim.dtype)
+        valid_sum = action_loss_mask_f.sum(dim=[1, 2]).clamp(min=1.0)
+        if action_input_valid.any():
+            action_loss_per_sample = (action_loss_per_dim * action_loss_mask_f).sum(dim=[1, 2]) / valid_sum
+        else:
+            action_loss_per_sample = action_loss_per_dim.mean(dim=[1, 2]) * 0.0
+        action_weight = self._training_weight(t_action)
+        action_loss = (action_loss_per_sample * action_weight).mean()
+        if self.enable_compact_future and future_video_len > 0 and future_noisy_local is not None:
+            future_out = outputs["video"][:, anchor_len:]
+            future_pred = self._decode_future_outputs(future_out, batch_size, future_steps)
+            error = future_pred - future_flow_target
+            compact_future_loss_per_token = error.pow(2).mean(dim=-1)
+            if teacher_valid is not None and teacher_valid.any():
+                compact_valid = teacher_valid.unsqueeze(-1).to(dtype=compact_future_loss_per_token.dtype)
+                compact_valid_sum = (compact_valid.sum(dim=1) * K_core).clamp(min=1.0)
+                compact_future_loss_per_sample = (
+                    (compact_future_loss_per_token * compact_valid).sum(dim=[1, 2]) / compact_valid_sum
+                )
+            else:
+                compact_future_loss_per_sample = compact_future_loss_per_token.mean(dim=[1, 2])
+
+            semantic_weight = self._training_weight(t_semantic)
+            compact_future_loss = (compact_future_loss_per_sample * semantic_weight).mean()
+
+            # Keep the slice even with both auxiliary loss weights at zero.
+            abstract_anchor_out = outputs["video"][:, :abstract_anchor_len]
+
+        total_loss = float(self.config.lambda_action) * action_loss
+        if self.enable_compact_future:
+            total_loss = total_loss + float(self.config.lambda_compact_future) * compact_future_loss
+
+        action_loss_log = action_loss.detach()
+        compact_future_loss_log = compact_future_loss.detach()
+        compact_var_loss_log = compact_var_loss.detach()
+        compact_cov_loss_log = compact_cov_loss.detach()
+        debug_abs_token_stats = bool(getattr(self.config, "debug_abs_token_stats", False))
+        with torch.no_grad():
+            if z_now is not None and z_now.shape[1] > 0:
+                z_now_full_std = z_now.detach().float().std(dim=1).mean()
+                z_now_core_std = z_now.detach()[:, :K_core].float().std(dim=1).mean()
+                z_now_full_norm = z_now.detach().float().norm(dim=-1).mean()
+            else:
+                z_now_full_std = torch.zeros((), device=device, dtype=torch.float32)
+                z_now_core_std = torch.zeros((), device=device, dtype=torch.float32)
+                z_now_full_norm = torch.zeros((), device=device, dtype=torch.float32)
+            abs_token_std = (
+                abstract_anchor_tokens.detach().float().std(dim=1).mean()
+                if debug_abs_token_stats and abstract_anchor_tokens.shape[1] > 0
+                else None
+            )
+
+            if z_future_target is not None:
+                zf = z_future_target.detach().float()
+                flat = zf.reshape(zf.shape[0], -1, zf.shape[-1])
+                z_future_target_full_std = flat.std(dim=1).mean()
+                z_future_target_core_std = flat.std(dim=1).mean()
+            else:
+                z_future_target_full_std = torch.zeros((), device=device, dtype=torch.float32)
+                z_future_target_core_std = torch.zeros((), device=device, dtype=torch.float32)
+
+        out = {
+            "loss": total_loss,
+            "action_loss": action_loss_log,
+            "compact_future_loss": compact_future_loss_log,
+            "compact_var_loss": compact_var_loss_log,
+            "compact_cov_loss": compact_cov_loss_log,
+            "z_now_full_std": z_now_full_std,
+            "z_now_core_std": z_now_core_std,
+            "z_now_full_norm": z_now_full_norm,
+            "z_future_target_full_std": z_future_target_full_std,
+            "z_future_target_core_std": z_future_target_core_std,
+            "rtc_training_delay": rtc_delays.float().mean().detach(),
+        }
+        if abs_token_std is not None:
+            out["abs_token_std"] = abs_token_std
+        return out
 
     # ------------------------------------------------------------------
     # Inference (override)

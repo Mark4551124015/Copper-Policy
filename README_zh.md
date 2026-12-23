@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1 align="center"><img src="assets/copper.png" width="32" height="32" align="absmiddle" alt="Copper-Policy 标志"> Copper-Policy</h1>
+<h1 align="center"><img src="assets/copper.png" width="32" height="32" align="absmiddle" alt="Copper-Policy 标志"> Copper-Policy [ICLR 2027]</h1>
 
 ### Focus on the Representation for Robust Robot Manipulation
 
@@ -18,9 +18,15 @@ The University of Hong Kong · The University of Sydney · Tsinghua University �
 
 **高效训练，强大控制。**
 
+[发布内容](#-发布内容) · [安装](#安装) · [评测](#评测权重) · [八卡训练](#八卡训练) · [常见问题](Q&A_zh.md)
+
 </div>
 
 ![Copper-Policy 概览：用于鲁棒操作的紧凑世界表征](assets/teaser.png)
+
+## 📢 最新动态
+
+- 🎉 我们的论文 [Copper-Policy](https://arxiv.org/abs/2609.32779) 已被 **ICLR 2027** 录用！
 
 ## ✨ 项目简介
 
@@ -38,264 +44,158 @@ Copper-Policy 联合学习紧凑的世界表征与机器人策略。通过任务
 
 </div>
 
-*以上为[论文与项目页面](https://zexinfeng-cn.github.io/works/copper-policy/#main-result)报告的结果。*
+*以上为[论文](https://arxiv.org/abs/2609.32779)与[项目页面](https://zexinfeng-cn.github.io/works/copper-policy/#main-result)报告的结果。重新训练后的表现见[常见问题](Q&A_zh.md#评测)。*
 
 ![Copper-Policy 模型架构](assets/method.png)
 
-## 📦 开源进度
+## 📦 发布内容
 
 - [x] 策略推理与基准评测
 - [x] 编码器下载与模拟器安装
-- [x] 真实机器人策略服务
+- [x] [真机策略服务端](https://github.com/Mark4551124015/Copper-Policy/blob/23d1a9461c55b917546b5c0a92eaae5e857109e5/README.md#-real-robot)（上一版）
+- [x] **训练代码**
 
 ### TODO
 
-- [ ] **训练代码——即将发布（Training code — coming soon）**
-- [x] [模型 checkpoint](https://huggingface.co/Mark455/Copper-Policy)
+- [x] [模型权重](https://huggingface.co/Mark455/Copper-Policy)
 - [ ] 数据集
 
-[安装](#️-安装) · [权重](#-权重) · [评测](#-评测) · [真实机器人](#-真实机器人) · [引用](#-引用)
+## 安装
 
-## 🛠️ 安装
+- 运行环境为 Linux x86_64、原生支持 BF16 的 NVIDIA GPU，以及兼容 CUDA 13.0 的驱动。
+- 请先安装 [uv](https://docs.astral.sh/uv/)、Git、FFmpeg、C++ 编译器和 unzip。
 
-### Agent 复现指引
-
-请先阅读 [AGENTS.md](AGENTS.md) 和英文[全新复现指南](agent_docs/REPRODUCING.md)，
-按步骤完成独立环境搭建、源码与权重下载、兼容修复、真实策略单回合验证及全量评测。
-辅助脚本位于 `tools/`；本地实验记录和环境清单不加入 Git。
-单回合验证结果不代表论文的全量评测成功率。
-
-完成安装后，使用以下命令启动或续跑参考配置的 8 卡全量评测：
+在仓库根目录按基准选择一条安装命令。后续脚本会自动选择对应环境。
 
 ```bash
-bash tools/fresh_run.sh -u tools/run_fresh_full.py
+bash scripts/setup.sh  # LIBERO / LIBERO-Plus
 ```
 
-启动脚本自动清除代理；评测入口为 LIBERO／LIBERO-Plus 选择 `.venv-libero`，为 RoboTwin 选择 `.venv`。
-全量启动器支持 `--out-dir`、`--gpu-ids` 和 `--order`；`fresh_full_v2` 示例、日志查看和结果检查方法见复现指南。
-
-**环境要求：** Linux x86_64、[uv](https://docs.astral.sh/uv/getting-started/installation/)、NVIDIA GPU 与 ffmpeg。提供的 lockfile 记录了我们验证过的环境（Python 3.10.16、PyTorch 2.9.0 / CUDA 13.0）。请根据自己的 GPU 和驱动适配 `pyproject.toml` 中的 PyTorch/CUDA 版本及软件源，并运行 `uv lock` 更新锁文件，再执行下方的 frozen 命令。
-
 ```bash
-git clone https://github.com/mark4551124015/copper-policy.git
-cd copper-policy
-bash tools/setup_envs.sh
-uv run --frozen --all-extras --no-sync python -m third_party.setup_sources all
+BENCHMARK=robotwin bash scripts/setup.sh  # RoboTwin
 ```
 
-使用两个独立 uv 环境隔离模拟器依赖：
+训练默认启用 SwanLab。安装后用 `.venv-swanlab/bin/swanlab login` 登录。只保留本地日志时，在安装和训练前执行 `export ENABLE_SWANLAB=0`。
 
-| 测评 | 环境 | 锁文件 | NumPy / Pillow |
-| --- | --- | --- | --- |
-| LIBERO / LIBERO-Plus | `.venv-libero` | `envs/libero/uv.lock` | 1.26.4 / 12.1.1 |
-| RoboTwin / 真实机器人 | `.venv` | `uv.lock` | 1.26.4 / 11.3.0 |
+## 评测权重
 
-测评启动器自动选择环境，无需激活 conda。两类模拟器各自锁定依赖版本。适配 PyTorch/CUDA 时，请修改两份 `pyproject.toml`，分别运行 `uv lock` 和 `uv lock --project envs/libero` 更新锁文件。
+用 `--ckpt public` 自动下载公开权重，或将 `public` 替换为本地 `.pt` 路径。评测无需训练数据。
 
-评测前请安装下面的模拟器资产。启动器会分别选择 LIBERO 和 LIBERO-Plus 源码，两个目录可以同时放在 `third_party/` 下。
+每个基准任选一条命令。**单局**用 GPU 0 跑一个任务，适合检查环境。**全量**用八张卡跑所有任务。单卡全量评测、断点续跑和查看分数见[评测常见问题](Q&A_zh.md#评测)。
 
-<details>
-<summary><b>LIBERO 与 LIBERO-Plus 安装</b></summary>
+### LIBERO
 
-独立锁定的 `envs/libero` 项目已包含 Python 依赖；上面的命令会下载源码。系统环境要求请参考 [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) 与 [LIBERO-Plus](https://github.com/sylvestf/LIBERO-plus) 安装指南。
+首次运行时，脚本会自动准备模拟器。
 
-LIBERO-Plus 还需要 ImageMagick 共享库（Ubuntu：`sudo apt-get install libmagickwand-dev`）及额外资产：
+**单局 · `libero_10`，任务 ID 为 0**
 
 ```bash
-uv run --frozen --all-extras --no-sync hf download Sylvest/LIBERO-plus assets.zip \
-  --repo-type dataset --local-dir third_party/LIBERO-plus
-unzip third_party/LIBERO-plus/assets.zip -d third_party/LIBERO-plus/libero/libero
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
-</details>
-
-<details>
-<summary><b>RoboTwin 安装</b></summary>
-
-编译 cuRobo 需要 C++ 编译器，以及与所安装 PyTorch 兼容的 CUDA toolkit。请自行适配 toolkit 版本，用 `CUDA_HOME` 指定安装路径，并根据 GPU 设置 `TORCH_CUDA_ARCH_LIST`。下方的 `12.0+PTX` 是我们 RTX 5090 环境的示例，请按实际硬件修改。
+**全量 · 40 个任务，每个任务 50 局，共 2,000 局**
 
 ```bash
-# RTX 5090；其他 GPU 请设置对应架构。
-TORCH_CUDA_ARCH_LIST='12.0+PTX' uv run --frozen --all-extras --no-sync bash tools/setup_robotwin.sh
-uv run --frozen --all-extras --no-sync bash -c \
-  'cd third_party/RoboTwin && bash script/_download_assets.sh'
+bash eval.sh --ckpt public \
+  --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 50
 ```
 
-安装脚本使用 SAPIEN 3.0.0b1、cuRobo v0.7.8 和 RoboTwin 版本 `c3ddfa8b97d5519efa828b075999bd0006778e5e`，并安装支持 Blackwell 渲染的 OIDN 2.3.3。详见 [RoboTwin 安装指南](https://robotwin-platform.github.io/doc/usage/robotwin-install.html)。
+### LIBERO-Plus
 
-**同步环境时保留 `--inexact`：** cuRobo 是单独编译安装的，精确模式的 `uv sync` 会移除它。更换 Python 或 PyTorch 后请重新运行安装脚本。
+首次运行前请安装 ImageMagick 的 MagickWand 库。LIBERO-Plus 与 LIBERO 共用权重。
 
-</details>
-
-## 🤗 权重
-
-### 预训练编码器
-
-一条命令下载两份策略权重及三个编码器预设：
+**单局 · `libero_10`，任务 ID 为 0**
 
 ```bash
-uv run --frozen --all-extras --no-sync python -m tools.download_weights all --yes
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --plus --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
-已有缓存会直接复用。下载前会显示预计空间需求和磁盘剩余空间。
-
-<div align="center">
-
-| 编码器 | 默认预设 | 来源 |
-| --- | --- | --- |
-| 世界编码器 | `vjepa2_1_vit_large_384` | [V-JEPA 2.1](https://github.com/facebookresearch/vjepa2) |
-| 视觉编码器 | `dinov2_with_registers_large` | [DINOv2](https://huggingface.co/facebook/dinov2-with-registers-large) |
-| 文本编码器与 tokenizer | `wan22_ti2v_5b` | [Wan 2.2](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) |
-
-</div>
-
-<details>
-<summary><b>手动下载编码器</b></summary>
+**全量 · 10,030 个扰动任务，每个任务 1 局，共 10,030 局**
 
 ```bash
-WORLD_DIR=pretrained_weights/world_encoder/vjepa2_1_vit_large_384
-mkdir -p "$WORLD_DIR"
-git clone --depth 1 https://github.com/facebookresearch/vjepa2.git "$WORLD_DIR/source"
-curl -fL --retry 3 -o "$WORLD_DIR/vjepa2_1_vitl_dist_vitG_384.pt" \
-  https://dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vitl_dist_vitG_384.pt
-
-uv run --frozen --all-extras --no-sync hf download facebook/dinov2-with-registers-large \
-  config.json model.safetensors \
-  --local-dir pretrained_weights/vision_encoder/dinov2_with_registers_large
-
-uv run --frozen --all-extras --no-sync hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers \
-  --include 'tokenizer/*' 'text_encoder/*' \
-  --local-dir pretrained_weights/text_encoder/wan22_ti2v_5b
+bash eval.sh --plus --ckpt public \
+  --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 1
 ```
 
-编码器预设与缓存路径定义在 `wan_va/modules/backbone_presets.py`。替换编码器时，需要与策略权重的结构匹配。
+### RoboTwin
 
-</details>
-
-### Copper-Policy 权重
-
-从 [Hugging Face](https://huggingface.co/Mark455/Copper-Policy) 下载两份权重：
+评测需要 Vulkan、[RoboTwin 2.0 源码](https://github.com/RoboTwin-Platform/RoboTwin/tree/c3ddfa8b97d5519efa828b075999bd0006778e5e) 和带 `nvcc` 的 CUDA 13.0 工具链。编译 cuRobo 时默认使用计算能力 8.0。如果 GPU 的计算能力不同，请在安装模拟器前设置 `TORCH_CUDA_ARCH_LIST`。
 
 ```bash
-uv run --frozen --all-extras --no-sync python -m tools.download_weights policy --yes
+export ROBOTWIN_ROOT=/path/to/RoboTwin CUDA_HOME=/usr/local/cuda-13.0
+bash scripts/setup_robotwin_sim.sh
 ```
 
-使用 `policy libero --yes` 或 `policy robotwin --yes` 可只下载对应模型。`all --yes` 会下载两份策略权重及三个编码器。已有完整权重会直接复用。
-
-下载后权重位于：
-
-<div align="center">
-
-| 基准 | 权重路径 |
-| --- | --- |
-| LIBERO / LIBERO-Plus | `pretrained_weights/copper_policy/libero/policy.pt` |
-| RoboTwin clean / randomized | `pretrained_weights/copper_policy/robotwin/policy.pt` |
-
-</div>
-
-LIBERO 与 LIBERO-Plus 共用一份权重。导出的权重包含策略参数、必要的模型配置及归一化统计量。推理直接加载训练后的策略，无需额外的 Wan transformer 初始化权重。
-
-## 🚀 评测
-
-### 完整运行四项基准
+**单局 · `adjust_bottle`**
 
 ```bash
-uv run --frozen --all-extras --no-sync bash run.sh \
-  --out-dir outputs/evaluation/full_v1 \
+bash eval_robotwin.sh --ckpt public --tasks adjust_bottle --gpu-id 0 --num-episodes 1
+```
+
+**全量 · clean 场景，50 个任务，每个任务 50 局，共 2,500 局**
+
+```bash
+bash eval_robotwin.sh --ckpt public --tasks all --num-episodes 50 \
   --gpu-ids 0,1,2,3,4,5,6,7
 ```
 
-按 **RoboTwin clean → LIBERO → RoboTwin randomized → LIBERO-Plus** 的顺序运行，默认开启编译和视频保存。
+评测随机场景时，在任一 RoboTwin 评测命令后加上 `--task-config demo_randomized`。
 
-<div align="center">
+## 八卡训练
 
-| 基准 | 完整任务范围 | 每任务 / 扰动实例的 episode 数 |
-| --- | --- | :---: |
-| RoboTwin clean | 50 个任务 | 50 |
-| LIBERO | 四个 suite，共 40 个任务 | 50 |
-| RoboTwin randomized | 50 个任务 | 50 |
-| LIBERO-Plus | 10,030 个扰动实例 | 1 |
+### 梯度检查点（Gradient Checkpointing）
 
-</div>
+训练前按**单卡显存**设置 [copper_config.py](copper_config.py) 中的 `_COMMON.gradient_checkpointing_interval`，LIBERO 和 RoboTwin 共用此设置。
 
-中断后续跑同一目录：
+| GPU | 推荐间隔 | 对显存和速度的影响 |
+| --- | --- | --- |
+| RTX 5090（32 GB） | `1` | MoT 每层都启用梯度检查点，节省显存，反向传播时需要更多重算。 |
+| 单卡显存 40 GB 及以上 | `4`（默认） | MoT 每 4 层启用一次，显存占用更高，重算更少，训练通常更快。 |
 
-```bash
-uv run --frozen --all-extras --no-sync bash run.sh \
-  --out-dir outputs/evaluation/full_v1 \
-  --gpu-ids 0,1,2,3,4,5,6,7 --resume
-```
+### 可选的 LMDB 和 V-JEPA 缓存
 
-### 单独运行一项基准
+以下命令默认使用 `MODE=cached`，同时开启两种缓存。LMDB 保存视频帧，减少重复解码。V-JEPA 缓存预先计算的特征，减少训练时的 GPU 计算量。两者都需要额外的磁盘空间和预处理时间。
 
-```bash
-uv run --frozen --all-extras --no-sync bash test_robotwin_clean.sh --all-tasks
-uv run --frozen --all-extras --no-sync bash test_libero.sh --all-tasks
-uv run --frozen --all-extras --no-sync bash test_robotwin_rand.sh --all-tasks
-uv run --frozen --all-extras --no-sync bash test_libero_plus.sh --all-tasks
-```
+如需跳过两种缓存，在预处理前执行 `export MODE=online`，训练时保持该设置。训练会直接解码视频并在线计算 V-JEPA 特征。仍需运行预处理脚本生成文本向量和动作统计量。
 
-设置 `EVAL_GPU_IDS=0` 可使用单卡；设置 `OUT_DIR` 可复用同一输出目录并跳过已完成的 episode。不加 `--all-tasks` 时，独立脚本使用较小的任务范围：10 个 clean 任务、6 个 randomized 任务、10 个 LIBERO 任务，或 500 个 LIBERO-Plus 实例。
+最新权重路径见 `train_out/<run-name>/latest_checkpoint.json`。数据格式和缓存空间估算见[训练数据](Q&A_zh.md#训练数据)。
 
-<details>
-<summary><b>评测参数与输出</b></summary>
+### LIBERO 训练
 
-<div align="center">
-
-| 参数 | RoboTwin | LIBERO / LIBERO-Plus |
-| --- | :---: | :---: |
-| 去噪步数 | 10 | 10 |
-| Replan 步数 | 24 | 10 |
-| 推理 seed | 0 | 7 |
-| 编译 | 开启 | 开启 |
-| 视频 | 保存 | 保存 |
-
-</div>
-
-每张 GPU 常驻一套策略、T5 与 V-JEPA，跨 task 复用。LIBERO 可通过 `MAX_TASKS_PER_GPU` 配置每卡环境客户端数，策略推理 batch size 仍为 1。RoboTwin 保留 expert check，评测接受的场景。
-
-输出包含 `summary.json`、逐任务结果、日志及标注 `succ` / `fail` 的视频。LIBERO-Plus 的总成功率按 episode 数加权；`all_tasks_completed` 表示评测是否完整完成。
-
-`--smoke` 减少 episode 数；`--dry-run` 预览命令；独立启动器可用 `--no-compile` 关闭编译。权重、episode 数和推理参数的覆盖方式见 `run.sh --help`。
-
-</details>
-
-<details>
-<summary><b>Note：LIBERO 语言映射</b></summary>
-
-LIBERO 训练数据集的语言指令与推理 benchmark 提供的指令有时存在差别，因此我们通过明文 prompt 精确查表，映射回训练指令。**LIBERO-Plus 的 language 扰动不进行映射**，保留 benchmark 原始指令；未匹配的 prompt 也直接使用原句。
-
-</details>
-
-## 🤖 真实机器人
-
-使用真实机器人权重启动 TCP 策略服务：
+预处理脚本会自动下载四套训练数据。
 
 ```bash
-uv run --frozen --all-extras --no-sync python wan_va/wan_va_server.py \
-  --checkpoint /path/to/realrobot.pt \
-  --t5-dir pretrained_weights/text_encoder/wan22_ti2v_5b \
-  --host 127.0.0.1 --port 8767 --compile-infer-action 0
+bash preprocess.sh
+bash train.sh --run-name copper-libero
 ```
 
-服务使用带长度前缀的 JSON 请求协议。模型预设位于 `inference/`，共享配置位于 `inference/config_base.json`。
+### RoboTwin 训练
+
+请准备本地 LeRobot v2.1 格式的 RoboTwin clean 数据。
+
+```bash
+export ROBOTWIN_DATASET_DIR=/path/to/robotwin-v21
+bash preprocess_robotwin.sh
+BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
+```
 
 ## 📚 引用
 
 ```bibtex
-@article{feng2026copper,
+@inproceedings{feng2027copper,
   title={Copper-Policy: Focus on the Representation for Robust Robot Manipulation},
   author={Feng, Zexin and Feng, Yixu and Xiao, Lingyu and Su, Shang and Zheng, Kexin and Xu, Chang and Shi, Mengkai and Feng, Shuo and Yan, Xintao},
-  journal={arXiv preprint arXiv:2609.32779},
-  year={2026}
+  booktitle={International Conference on Learning Representations (ICLR)},
+  year={2027},
+  url={https://arxiv.org/abs/2609.32779}
 }
 ```
 
 ## 🙏 致谢
 
-本项目基于 [FastWAM](https://github.com/yuantianyuan01/FastWAM) 与 [LingBot-VA](https://github.com/robbyant/lingbot-va) 的 codebase。感谢这些项目的作者，以及 [V-JEPA](https://github.com/facebookresearch/vjepa2)、[DINOv2](https://github.com/facebookresearch/dinov2)、[Wan](https://github.com/Wan-Video/Wan2.2)、[LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO)、[LIBERO-Plus](https://github.com/sylvestf/LIBERO-plus) 和 [RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin) 团队的开源工作。
+本项目基于 [FastWAM](https://github.com/yuantianyuan01/FastWAM) 与 [LingBot-VA](https://github.com/robbyant/lingbot-va) 的代码。感谢这些项目的作者，以及 [V-JEPA](https://github.com/facebookresearch/vjepa2)、[DINOv2](https://github.com/facebookresearch/dinov2)、[Wan](https://github.com/Wan-Video/Wan2.2)、[LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO)、[LIBERO-Plus](https://github.com/sylvestf/LIBERO-plus) 和 [RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin) 团队的开源工作。
 
-数据集转换为 LMDB 使用了我们自己的 [lerobot-tools](https://github.com/Mark4551124015/lerobot-tools)。
+感谢 [lerobot-tools](https://github.com/Mark4551124015/lerobot-tools) 提供 LMDB 转换工具。仓库内的转换脚本为 `tools/preprocess_lmdb.py`。
 
 感谢 Codex 协助整理本次开源发布的代码。
 

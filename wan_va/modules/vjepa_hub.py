@@ -6,11 +6,10 @@ from typing import Optional
 
 import torch
 
-from .backbone_presets import WORLD_ENCODER_PRESETS, world_cache_dir, world_cache_ready
 
-
-_DEFAULT_VJEPA_REPO = "facebookresearch/vjepa2"
-_DEFAULT_VJEPA_CACHE_DIRNAME = "facebookresearch_vjepa2_main"
+_VJEPA_REVISION = "204698b45b3712590f06245fbfba32d3be539812"
+_DEFAULT_VJEPA_REPO = f"facebookresearch/vjepa2:{_VJEPA_REVISION}"
+_DEFAULT_VJEPA_CACHE_DIRNAME = f"facebookresearch_vjepa2_{_VJEPA_REVISION}"
 
 
 def _candidate_local_repo_paths() -> tuple[Path, ...]:
@@ -47,29 +46,10 @@ def resolve_local_vjepa_repo() -> Optional[Path]:
 
 
 def load_vjepa_model(model_name: str):
-    if model_name in WORLD_ENCODER_PRESETS:
-        if not world_cache_ready(model_name):
-            raise FileNotFoundError(
-                f"V-JEPA cache missing at {world_cache_dir(model_name)}. "
-                f"Run 'python -m tools.cache_backbones world {model_name}' first."
-            )
-        preset = WORLD_ENCODER_PRESETS[model_name]
-        cache = world_cache_dir(model_name)
-        encoder, predictor = torch.hub.load(str(cache / "source"), preset.hub_entry, source="local", pretrained=False)
-        payload = torch.load(cache / preset.checkpoint_name, map_location="cpu", mmap=True, weights_only=False)
-        if not isinstance(payload, dict) or preset.checkpoint_key not in payload or "predictor" not in payload:
-            raise ValueError(f"Invalid V-JEPA checkpoint in {cache / preset.checkpoint_name}")
-
-        def clean_keys(state):
-            return {key.removeprefix("module.").removeprefix("backbone."): value for key, value in state.items()}
-
-        encoder.load_state_dict(clean_keys(payload[preset.checkpoint_key]), strict=True)
-        predictor.load_state_dict(clean_keys(payload["predictor"]), strict=True)
-        return encoder, predictor
     local_repo = resolve_local_vjepa_repo()
     if local_repo is not None:
         return torch.hub.load(str(local_repo), model_name, source="local")
-    return torch.hub.load(_DEFAULT_VJEPA_REPO, model_name)
+    return torch.hub.load(_DEFAULT_VJEPA_REPO, model_name, trust_repo=True, skip_validation=True)
 
 
 __all__ = ["load_vjepa_model", "resolve_local_vjepa_repo"]

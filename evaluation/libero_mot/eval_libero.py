@@ -1,25 +1,7 @@
 #!/usr/bin/env python3
-"""Direct LIBERO evaluation for Copper-Policy checkpoints.
+"""LIBERO and LIBERO-Plus simulation with live UMT5 instruction encoding."""
 
-Does NOT require a websocket server — the model is loaded and run in-process.
-
-Usage:
-    # Full suite
-    python evaluation/libero_mot/eval_libero.py \
-        --ckpt pretrained_weights/copper_policy/libero/policy.pt \
-        --suite libero_spatial \
-        --out-dir outputs/eval/libero \
-        --t5-dir pretrained_weights/text_encoder/wan22_ti2v_5b \
-        --dino-model facebook/dinov2-with-registers-large
-
-    # Task subset (tasks 0..4)
-    python evaluation/libero_mot/eval_libero.py \
-        --ckpt ... --suite libero_spatial --task-range 0 5
-
-    # Summarize after evaluation
-    python evaluation/libero_mot/summarize.py --out-dir outputs/eval/libero
-"""
-
+from functools import lru_cache
 import argparse
 import copy
 import contextlib
@@ -45,26 +27,20 @@ import imageio
 import numpy as np
 import torch
 from easydict import EasyDict
-LIBERO_IMPORT_ERROR = None
-try:
-    from libero.libero import benchmark
-    from libero.libero.envs import OffScreenRenderEnv
-except ImportError as exc:
-    LIBERO_IMPORT_ERROR = exc
-    benchmark = None
-    OffScreenRenderEnv = None
+from libero.libero import benchmark
+from libero.libero.envs import OffScreenRenderEnv
 from tqdm import tqdm
 
 if not hasattr(np, "float_"):
     np.float_ = np.float64
 
-from inference.config import VA_CONFIGS
-from inference.model import (
-    build_semantic_mot_model,
-    load_semantic_mot_checkpoint,
+from wan_va.modules.policy_checkpoint import (
+    build_action_denormalizer, checkpoint_stats, configure_policy, load_policy_weights,
 )
+from wan_va.configs import VA_CONFIGS
+from wan_va.modules.semantic_mot_utils import build_semantic_mot_model
 from wan_va.modules.vjepa_hub import load_vjepa_model
-from inference.precision import _keep_selected_tensors_fp32
+from wan_va.distributed.ddp_config import _keep_selected_tensors_fp32
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -104,6 +80,7 @@ _TASK_VARIANT_SUFFIX_PATTERNS = (
     re.compile(r"_language_\d+$"),
     re.compile(r"_light_\d+$"),
     re.compile(r"_level\d+_sample\d+$"),
+    re.compile(r"_moved$"),
     re.compile(r"_add_\d+$"),
     re.compile(r"_table_\d+$"),
     re.compile(r"_tb_\d+$"),
@@ -256,31 +233,30 @@ def _load_dataset_task_descriptions(dataset_root: str, suite: str) -> dict:
         root = ROOT / root
 
     task_file = root / _suite_dataset_name(suite) / "meta" / "tasks.jsonl"
-    if not task_file.exists():
-        raise FileNotFoundError(f"Dataset task metadata not found: {task_file}")
-
+    tasks = [json.loads(line)["task"] for line in task_file.read_text().splitlines() if line.strip()]
     descriptions = {}
-    with open(task_file, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            item = json.loads(line)
-            task_text = str(item["task"])
-            for task_key in _candidate_task_keys(task_text):
-                descriptions.setdefault(task_key, task_text)
+    for task_text in tasks:
+        for task_key in _candidate_task_keys(task_text):
+            descriptions.setdefault(task_key, task_text)
     return descriptions
 
 
-def _resolve_task_description(task, dataset_descriptions: dict | None, *,
-                              suite_name=None, task_id=None,
-                              description_source="mapping", prompt_mapping_path=None) -> str:
-    if "_language_" in task.name:
+@lru_cache(maxsize=2)
+def _prompt_mapping(backend):
+    table = json.loads((ROOT / "assets/libero_prompt_mapping.json").read_text())
+    if table["version"] != 2:
+        raise ValueError("Expected a version 2 LIBERO prompt map")
+    return table["prompt_to_training"][backend]
+
+
+def _resolve_task_description(task, dataset_descriptions=None, *, description_source="mapping"):
+    # The default mapping uses only the benchmark instruction as the lookup key.
+    if "_language_" in task.name or description_source == "benchmark":
         return task.language
     if description_source == "mapping":
-        from inference.prompt_mapping import resolve_training_prompt
-        return resolve_training_prompt(task.language, task_name=task.name,
-                                       mapping_path=prompt_mapping_path)
+        backend = os.environ.get("COPPER_LIBERO_BACKEND", "libero")
+        return _prompt_mapping(backend).get(task.language, task.language)
+
     if dataset_descriptions is None:
         return task.language
 
@@ -315,13 +291,8 @@ def _config_from_checkpoint_or_registry(payload, config_name: str):
         for key, value in config_overrides.items():
             cfg[key] = copy.deepcopy(value)
         cfg_source += "+overrides"
-    if config_name == "config_libero_train" and os.environ.get("COPPER_LIBERO_DATASET"):
-        dataset_root = Path(os.environ["COPPER_LIBERO_DATASET"]).expanduser()
-        cfg.dataset_path = str(dataset_root)
-        cfg.empty_emb_path = str(dataset_root / "empty_emb.pt")
-        cfg.dino_spatial_norm_path = str(dataset_root / "vjepa_spatial_norm.json")
     # Eval should restore checkpoint weights only; avoid re-initializing from WAN.
-    cfg.pretrain_video_backbone = ""
+    configure_policy(cfg, payload, views=2, action_dim=7)
     return cfg, cfg_source
 
 
@@ -380,8 +351,7 @@ def load_model(ckpt_path: str, config_name: str, device: str, dtype: torch.dtype
     if not bool(getattr(cfg, "use_proprio", False)):
         cfg.proprio_dim = 0
     model, model_cfg = build_semantic_mot_model(cfg, device=device, dtype=dtype)
-    state_dict = payload.get("state_dict", payload)
-    model.load_state_dict(state_dict, strict=False)
+    load_policy_weights(model, payload)
     model = model.to(device=device, dtype=dtype)
     use_custom_fp32_precision = bool(
         getattr(cfg, "enable_custom_fp32_precision", False)
@@ -392,8 +362,9 @@ def load_model(ckpt_path: str, config_name: str, device: str, dtype: torch.dtype
     if hasattr(model, "apply_precision_policy"):
         model.apply_precision_policy()
     model = model.eval()
-    step = payload.get("step", "?") if isinstance(payload, dict) else "?"
-    print(f"Loaded checkpoint from step {step}: {ckpt_path}")
+    step = payload.get("step")
+    label = f"step {step}" if step is not None else "policy"
+    print(f"Loaded {label} from {ckpt_path}")
     print(f"Eval config source: {cfg_source} ({config_name})")
     return model, cfg
 
@@ -403,6 +374,8 @@ def load_model(ckpt_path: str, config_name: str, device: str, dtype: torch.dtype
 # ──────────────────────────────────────────────────────────────────────────────
 
 def load_text_encoder(t5_dir: str, device: str, dtype: torch.dtype):
+    if str(t5_dir).startswith("cached:"):
+        raise ValueError("Evaluation requires live UMT5. Set --t5-dir to the Wan encoder directory.")
     from transformers import UMT5EncoderModel, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(t5_dir, subfolder="tokenizer")
     encoder = UMT5EncoderModel.from_pretrained(t5_dir, torch_dtype=dtype, subfolder="text_encoder").to(device).eval()
@@ -419,6 +392,8 @@ def encode_text(
     max_length: int | None = DEFAULT_TEXT_EMB_MAX_TOKENS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns embeddings and a real-token mask with zero-padding past real tokens.
+
+    Matches the preprocessing in preprocess_wan22.py so eval is consistent with training.
     """
     text = _prompt_clean(text)
     if max_length is None:
@@ -764,75 +739,14 @@ def extract_proprio(obs: dict, proprio_dim: int, device: str, dtype: torch.dtype
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Proprio normalization (checkpoint proprio normalization)
+# Proprio normalization (mirrors training: lerobot_ours_dataset._normalize_proprio)
 # ──────────────────────────────────────────────────────────────────────────────
-
-def _load_proprio_norm_stats(dataset_path: str, suite: str | None = None) -> dict:
-    """Load shared proprio stats for observation.state from dataset root only."""
-    import json as _json
-
-    del suite
-    base = Path(dataset_path)
-    if not base.is_absolute():
-        base = ROOT / base
-
-    global_stats_file = base / "global_stats.json"
-    if not global_stats_file.exists():
-        raise FileNotFoundError(
-            "Shared proprio stats are required for evaluation. "
-            f"Expected {global_stats_file}."
-        )
-    payload = _json.loads(global_stats_file.read_text())
-    field_stats = payload.get("observation.state")
-    if field_stats is None:
-        raise KeyError(f"Missing observation.state in {global_stats_file}")
-    return {"observation.state": field_stats}
-
-
-def _load_action_norm_stats(dataset_path: str) -> dict:
-    import json as _json
-
-    base = Path(dataset_path)
-    if not base.is_absolute():
-        base = ROOT / base
-
-    global_stats_file = base / "global_stats.json"
-    if not global_stats_file.exists():
-        raise FileNotFoundError(
-            "Shared action stats are required when cfg.norm_stat does not contain the requested mode. "
-            f"Expected {global_stats_file}."
-        )
-    payload = _json.loads(global_stats_file.read_text())
-    field_stats = payload.get("action")
-    if field_stats is None:
-        raise KeyError(f"Missing action in {global_stats_file}")
-    return field_stats
-
-
-def _build_action_affine_params(mode: str, center: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if mode == "z-score":
-        affine_scale = 1.0 / (scale + 1e-8)
-        affine_offset = -center / (scale + 1e-8)
-        return affine_scale, affine_offset
-
-    input_min = center.copy()
-    input_max = scale.copy()
-    input_range = input_max - input_min
-    ignore_dim = input_range < 1e-4
-    safe_range = input_range.copy()
-    safe_range[ignore_dim] = 2.0
-
-    affine_scale = 2.0 / safe_range
-    affine_offset = -1.0 - affine_scale * input_min
-    affine_offset[ignore_dim] = -input_min[ignore_dim]
-    return affine_scale, affine_offset
-
 
 def build_proprio_normalizer(
     cfg,
     suite: str | None = None,
 ) -> dict | None:
-    """Return a normalizer dict (from checkpoint normalization metadata) or None."""
+    """Return a normalizer dict (matching training _build_proprio_normalizer) or None."""
     if not bool(getattr(cfg, "use_proprio", False)) or int(getattr(cfg, "proprio_dim", 0) or 0) <= 0:
         return None
     mode = str(getattr(cfg, "proprio_norm_mode", "none") or "none").lower()
@@ -844,46 +758,17 @@ def build_proprio_normalizer(
             "Only 'z-score', 'min/max', and 'none' are allowed for proprio normalization."
         )
 
-    embedded = (getattr(cfg, "checkpoint_normalization", None) or {}).get("proprio")
-    if embedded is not None:
-        if str(embedded["mode"]).lower() != mode:
-            raise ValueError("Checkpoint proprio normalization mode differs from model config")
-        return {
-            "mode": mode,
-            "center": torch.as_tensor(embedded["center"], dtype=torch.float32),
-            "scale": torch.as_tensor(embedded["scale"], dtype=torch.float32),
-            "clip": float(embedded.get("clip", getattr(cfg, "proprio_norm_clip", 5.0))),
-            "suite": suite,
-            "zscore_exclude_dims": tuple(int(x) for x in embedded.get("zscore_exclude_dims", ())),
-        }
-
-    if not hasattr(cfg, "dataset_path"):
-        raise ValueError("proprio_norm_mode is set but cfg has no dataset_path")
-
-    stats = _load_proprio_norm_stats(cfg.dataset_path, suite=suite)
-    field_stats = stats["observation.state"]
-    if mode == "z-score":
-        center = torch.as_tensor(field_stats["mean"], dtype=torch.float32)
-        scale = torch.as_tensor(field_stats["std"], dtype=torch.float32)
-    else:
-        center = torch.as_tensor(field_stats["min"], dtype=torch.float32)
-        scale = torch.as_tensor(field_stats["max"], dtype=torch.float32)
-    clip = float(getattr(cfg, "proprio_norm_clip", 5.0))
-
+    embedded = checkpoint_stats(cfg, "proprio")
+    if embedded["mode"] != mode:
+        raise ValueError("Proprio normalization differs between model and checkpoint")
     return {
         "mode": mode,
-        "center": center,
-        "scale": scale,
-        "clip": clip,
+        "center": torch.as_tensor(embedded["center"], dtype=torch.float32),
+        "scale": torch.as_tensor(embedded["scale"], dtype=torch.float32),
+        "clip": float(embedded.get("clip", cfg.proprio_norm_clip)),
         "suite": suite,
-        "zscore_exclude_dims": tuple(int(x) for x in (getattr(cfg, "proprio_zscore_exclude_dims", ()) or ())),
+        "zscore_exclude_dims": tuple(embedded.get("zscore_exclude_dims", ())),
     }
-
-
-def _format_float_list(values, ndigits: int = 4) -> str:
-    return "[" + ",".join(f"{float(v):.{ndigits}f}" for v in values) + "]"
-
-
 
 
 def print_eval_proprio(
@@ -954,86 +839,6 @@ def obs_to_model_input(
 # Action denormalization
 # ──────────────────────────────────────────────────────────────────────────────
 
-def build_action_denormalizer(cfg, clip_norm: float | None = 5.0):
-    """Return a function that converts normalized model output to 7-DOF EEF actions."""
-    embedded = (getattr(cfg, "checkpoint_normalization", None) or {}).get("action")
-    if embedded is not None:
-        mode = str(embedded["mode"]).lower()
-        if mode not in {"z-score", "min/max", "q01/q99"}:
-            raise ValueError(f"Unsupported embedded action normalization mode: {mode}")
-        center = np.asarray(embedded["center"], dtype=np.float32)
-        scale = np.asarray(embedded["scale"], dtype=np.float32)
-        zscore_exclude_dims = tuple(int(x) for x in embedded.get("zscore_exclude_dims", ()))
-        affine_scale, affine_offset = _build_action_affine_params(mode, center, scale)
-
-        def denormalize(action_norm):
-            if clip_norm is not None:
-                action_norm = np.clip(action_norm, -float(clip_norm), float(clip_norm))
-            physical = (action_norm - affine_offset) / affine_scale
-            if mode == "z-score" and zscore_exclude_dims:
-                physical[..., list(zscore_exclude_dims)] = action_norm[..., list(zscore_exclude_dims)]
-            return physical
-
-        return denormalize
-    norm_stat = dict(cfg.norm_stat)
-    zscore_exclude_dims = tuple(int(x) for x in (getattr(cfg, "action_zscore_exclude_dims", ()) or ()))
-    mode = str(getattr(cfg, "action_norm_mode", "auto") or "auto").lower()
-    try:
-        if mode in {"auto", ""}:
-            if "mean" in norm_stat and "std" in norm_stat:
-                mode = "z-score"
-            elif "min" in norm_stat and "max" in norm_stat:
-                mode = "min/max"
-            elif "q01" in norm_stat and "q99" in norm_stat:
-                mode = "q01/q99"
-            else:
-                raise KeyError(
-                    "norm_stat must contain either mean/std, min/max, or q01/q99. "
-                    f"Available keys: {sorted(norm_stat.keys())}"
-                )
-
-        if mode == "z-score":
-            center = np.array(norm_stat["mean"], dtype=np.float32)
-            scale = np.array(norm_stat["std"], dtype=np.float32)
-        elif mode == "min/max":
-            center = np.array(norm_stat["min"], dtype=np.float32)
-            scale = np.array(norm_stat["max"], dtype=np.float32)
-        elif mode == "q01/q99":
-            center = np.array(norm_stat["q01"], dtype=np.float32)
-            scale = np.array(norm_stat["q99"], dtype=np.float32)
-        else:
-            raise ValueError(f"Unsupported action_norm_mode={mode!r}")
-    except KeyError:
-        if not hasattr(cfg, "dataset_path"):
-            raise
-        merged = _load_action_norm_stats(cfg.dataset_path)
-        merged.update(norm_stat)
-        norm_stat = merged
-        if mode == "z-score":
-            center = np.array(norm_stat["mean"], dtype=np.float32)
-            scale = np.array(norm_stat["std"], dtype=np.float32)
-        elif mode == "min/max":
-            center = np.array(norm_stat["min"], dtype=np.float32)
-            scale = np.array(norm_stat["max"], dtype=np.float32)
-        elif mode == "q01/q99":
-            center = np.array(norm_stat["q01"], dtype=np.float32)
-            scale = np.array(norm_stat["q99"], dtype=np.float32)
-        else:
-            raise ValueError(f"Unsupported action_norm_mode={mode!r}")
-    affine_scale, affine_offset = _build_action_affine_params(mode, center, scale)
-
-    def denormalize(action_norm: np.ndarray) -> np.ndarray:
-        # action_norm: [horizon, action_dim=7]
-        if clip_norm is not None:
-            action_norm = np.clip(action_norm, -float(clip_norm), float(clip_norm))
-        physical = (action_norm - affine_offset) / affine_scale
-        if mode == "z-score" and zscore_exclude_dims:
-            physical[..., list(zscore_exclude_dims)] = action_norm[..., list(zscore_exclude_dims)]
-        return physical                           # [horizon, 7]
-
-    return denormalize
-
-
 def apply_gripper_transform(
     actions: np.ndarray,
     mode: str,
@@ -1102,6 +907,21 @@ def predict_action_chunk(
 # ──────────────────────────────────────────────────────────────────────────────
 # Environment helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+def load_task_init_states(task):
+    from libero.libero import get_libero_path
+
+    root = Path(get_libero_path("init_states"))
+    name = task.init_states_file
+    # LIBERO-Plus stores a single state per new-object variant. Appearance
+    # and language variants share the original task's initial states.
+    if "_add_" in name or "_level" in name:
+        path = root / "libero_newobj" / task.problem_folder / name
+        return torch.load(path, weights_only=False).reshape(1, -1)
+    name = re.sub(r"_(?:language|view|light)_.*(?=\.pruned_init$)", "", name)
+    name = re.sub(r"_(?:table|tb)_\d+(?=\.pruned_init$)", "", name)
+    return torch.load(root / task.problem_folder / name, weights_only=False)
+
 
 def make_env(task, retries: int = 5) -> OffScreenRenderEnv:
     from libero.libero import get_libero_path
@@ -1352,21 +1172,26 @@ def run_task(
     episode_indices: list[int] | None = None,
     inference_lock=None,
     action_client=None,
+    progress_path: Path | None = None,
 ) -> dict:
+    print(f"\n  Task {task_id}: {task_description}")
     instruction_template = getattr(cfg, "instruction_template", FASTWAM_INSTRUCTION_TEMPLATE)
 
     # Build text context (reuse same embedding for all trials)
     if action_client is None and (tokenizer is None or text_encoder is None):
         raise RuntimeError(
-            "Text encoder is required but not loaded. Pass --t5-dir or use --no-text to disable."
+            "Text encoder is required but not loaded. Pass --t5-dir."
         )
     instruction_text = build_instruction_text(task_description, instruction_template)
-    instruction_text, _ = append_semantic_neutral_suffix(
+    instruction_text, appended_suffix = append_semantic_neutral_suffix(
         instruction_text,
         task_id=task_id,
         enabled=lang_random_suffix,
         base_seed=lang_suffix_seed,
     )
+    print(instruction_text)
+    if appended_suffix is not None:
+        print(f"Appended semantic-neutral suffix: {appended_suffix!r} (seed={lang_suffix_seed})")
     text_emb_max_tokens = _resolve_text_emb_max_tokens(cfg)
     use_padding_mask = _resolve_text_emb_use_padding_mask(cfg)
     if text_emb_max_tokens > 0:
@@ -1390,7 +1215,14 @@ def run_task(
     else:
         context = context_mask = None
 
-    env = make_env(task)
+    from evaluation.libero_mot.timing import TimedEnvironment
+    task_started = time.perf_counter()
+    timing = {}
+    if action_client is not None:
+        action_client.reset_metrics()
+    started = time.perf_counter()
+    env = TimedEnvironment(make_env(task), timing)
+    timing["env_create_s"] = time.perf_counter() - started
 
     selected_episode_indices = (
         list(range(num_trials)) if episode_indices is None else list(episode_indices)
@@ -1456,12 +1288,35 @@ def run_task(
             result["failure_episodes"].append(trial_idx)
 
         tag = task_description.lower().replace(" ", "_")[:40]
+        print(
+            f"[{suite_name} task={task_id}] trial {trial_idx}: {'SUCCESS' if success else 'FAIL'} "
+            f"| {result['successes']}/{len(result['success_episodes']) + len(result['failure_episodes'])}",
+            flush=True,
+        )
 
+        video_started = time.perf_counter()
         if save_video_flag and frames:
             fname = f"{DATE_TIME}--task{task_id}--trial{trial_idx}--{tag}--{'succ' if success else 'fail'}.mp4"
             save_video(frames, video_dir / fname)
 
+        timing["video_s"] = timing.get("video_s", 0.0) + time.perf_counter() - video_started
+        timing["task_wall_s"] = time.perf_counter() - task_started
+        if action_client is not None:
+            timing.update(action_client.metrics)
+        result["timing"] = dict(timing)
+
+        if progress_path is not None:
+            completed = sorted(result["success_episodes"] + result["failure_episodes"])
+            partial = {**result, "episode_indices": completed, "total_episodes": len(completed),
+                       "duration": time.time() - t0, "end_time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            progress_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = progress_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(partial, indent=2), encoding="utf-8")
+            os.replace(temporary, progress_path)
+
     env.close()
+    timing["task_wall_s"] = time.perf_counter() - task_started
+    result["timing"] = dict(timing)
     result["duration"] = time.time() - t0
     result["end_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
     return result
@@ -1477,11 +1332,11 @@ def configure_compiled_inference(model, anchor_encoder, args, device):
     Disable CUDA Graph replay: independently compiled encoder/prefill/denoising
     stages pass outputs to one another and must not reuse graph-owned buffers.
     """
-    enabled = not args.no_compile and str(device).startswith("cuda")
+    enabled = args.compile_inference and str(device).startswith("cuda")
     if enabled:
         def compile_stage(fn):
             return torch.compile(fn, fullgraph=False, dynamic=False,
-                                 options={"triton.cudagraphs": False})
+                                 options={"triton.cudagraphs": False, "emulate_precision_casts": False})
         for attr, fn in (
             ("_compactor_infer_fn", getattr(model, "compactor", None)),
             ("_current_spatial_dino_encoder_infer_fn", getattr(model, "current_spatial_dino_encoder", None)),
@@ -1493,17 +1348,20 @@ def configure_compiled_inference(model, anchor_encoder, args, device):
         if anchor_encoder is not None:
             anchor_encoder = compile_stage(anchor_encoder)
     print(f"Compile tensor stages: {enabled}; CUDA Graph replay: disabled", flush=True)
-    settings_path = Path(args.out_dir) / args.suite / "evaluation_settings.json"
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps({
-        "compile": enabled, "cudagraphs": False,
-        "num_inference_steps": args.num_inference_steps,
-        "replan_steps": args.replan_steps if args.replan_steps > 0 else int(model.config.action_per_frame),
-        "seed": args.seed, "num_trials": args.num_trials,
-        "description_source": args.description_source,
-        "prompt_mapping": str(args.prompt_map) if args.description_source == "mapping" else None,
-    }, indent=2))
     return anchor_encoder
+
+
+def _write_eval_settings(args, suite_dir, replan_steps):
+    settings = {
+        "compile": args.compile_inference, "cudagraphs": False,
+        "num_inference_steps": args.num_inference_steps, "replan_steps": replan_steps,
+        "seed": args.seed, "num_trials": args.num_trials,
+        "description_source": args.description_source, "text_encoder": "live UMT5",
+        "backend": os.environ.get("COPPER_LIBERO_BACKEND", "libero"),
+    }
+    tmp = suite_dir / f".settings-{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(settings, indent=2))
+    tmp.replace(suite_dir / "evaluation_settings.json")
 
 
 def create_persistent_runtime(args):
@@ -1535,7 +1393,7 @@ def create_persistent_runtime(args):
         spatial_grid_size * DINO_PATCH_SIZE,
         spatial_grid_size * DINO_PATCH_SIZE,
     )
-    if args.no_text or not args.t5_dir:
+    if not args.t5_dir:
         raise ValueError("Persistent evaluation requires --t5-dir and text conditioning")
     tokenizer, text_encoder = load_text_encoder(args.t5_dir, device, dtype)
     if teacher_type == "vjepa":
@@ -1638,17 +1496,12 @@ def run_persistent_task(runtime, args, suite_name: str, task_id: int, result_tag
         proprio_normalizer = build_proprio_normalizer(runtime["cfg"], suite=suite_name)
         suite_dir = Path(args.out_dir) / suite_name
         suite_dir.mkdir(parents=True, exist_ok=True)
+        _write_eval_settings(args, suite_dir, runtime["replan_steps"])
         video_dir = suite_dir / "videos"
         if args.save_video:
             video_dir.mkdir(parents=True, exist_ok=True)
         cache[suite_name] = (task_suite, descriptions, proprio_normalizer, suite_dir, video_dir)
     task_suite, descriptions, proprio_normalizer, suite_dir, video_dir = cache[suite_name]
-    if getattr(args, "task_output_root", None):
-        suite_dir = Path(args.task_output_root) / f"{suite_name}_task{task_id}" / suite_name
-        suite_dir.mkdir(parents=True, exist_ok=True)
-        video_dir = suite_dir / "videos"
-        if args.save_video:
-            video_dir.mkdir(parents=True, exist_ok=True)
     if task_id < 0 or task_id >= task_suite.n_tasks:
         raise ValueError(f"Invalid task {suite_name}:{task_id}")
     episode_start, episode_end = (0, int(args.num_trials)) if args.episode_range is None else args.episode_range
@@ -1656,15 +1509,23 @@ def run_persistent_task(runtime, args, suite_name: str, task_id: int, result_tag
         raise ValueError(f"Invalid episode range [{episode_start}, {episode_end})")
     episode_indices = list(range(episode_start, episode_end))
     task = task_suite.get_task(task_id)
-    task_description = _resolve_task_description(
-        task, descriptions, suite_name=suite_name, task_id=task_id,
-        description_source=args.description_source, prompt_mapping_path=args.prompt_map)
-    existing = _load_existing_episode_outcomes(suite_dir).get(task_id, {}) if args.resume else {}
+    task_description = _resolve_task_description(task, descriptions, description_source=args.description_source)
+    # Each task is claimed once by the shared queue. Snapshot earlier attempts
+    # once per client/suite instead of rereading every result JSON for every task.
+    resume_outcomes = runtime.setdefault("resume_outcomes", {})
+    if args.resume and suite_name not in resume_outcomes:
+        resume_outcomes[suite_name] = _load_existing_episode_outcomes(suite_dir)
+    existing = resume_outcomes.get(suite_name, {}).get(task_id, {}) if args.resume else {}
     requested = [idx for idx in episode_indices if idx not in existing]
     if not requested:
         print(f"Task {suite_name}:{task_id}: already complete, skip")
         return {"skipped": True}
-    init_states = task_suite.get_task_init_states(task_id)
+    # A resumed run must not overwrite the progress file of the interrupted run.
+    # Keep per-episode records from earlier attempts under distinct tags so that
+    # summarize/resume can merge non-overlapping episode ranges.
+    if requested != episode_indices:
+        result_tag = _make_resume_result_tag(result_tag, requested)
+    init_states = load_task_init_states(task)
     while len(init_states) < episode_end:
         init_states = np.concatenate([init_states, init_states], axis=0)
     result = run_task(
@@ -1688,11 +1549,14 @@ def run_persistent_task(runtime, args, suite_name: str, task_id: int, result_tag
         episode_indices=requested,
         inference_lock=inference_lock,
         action_client=action_client,
+        progress_path=suite_dir / "_parts" / f"{result_tag}_results.json",
     )
     parts_dir = suite_dir / "_parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
-    with open(parts_dir / f"{result_tag}_results.json", "w") as f:
-        json.dump(result, f, indent=2)
+    result_path = parts_dir / f"{result_tag}_results.json"
+    temporary = result_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    os.replace(temporary, result_path)
     print(f"Task {suite_name}:{task_id}: {result['successes']}/{result['total_episodes']} | {result['duration']:.0f}s")
     return result
 
@@ -1714,14 +1578,13 @@ def run_evaluation(args):
     else:
         print("Proprio input: disabled")
     if args.zero_proprio:
-        print("Eval proprio mode: zero normalized proprio (keeps proprio token, keeps the checkpoint proprio token)")
+        print("Eval proprio mode: zero normalized proprio (keeps proprio token, matches training dropout semantics)")
     if proprio_normalizer is not None:
         print(
             "Proprio normalization: "
             f"{proprio_normalizer['mode']} suite={proprio_normalizer['suite']} "
             f"(clip={proprio_normalizer['clip']})"
         )
-
 
     per_view_size = tuple(cfg.per_view_image_size)
     action_horizon = int(cfg.future_blocks) * int(cfg.action_per_frame)
@@ -1758,10 +1621,8 @@ def run_evaluation(args):
     else:
         encoder_image_size = (spatial_grid_size * DINO_PATCH_SIZE, spatial_grid_size * DINO_PATCH_SIZE)
 
-    if args.no_text:
-        raise SystemExit("--no-text is not supported: this model requires text conditioning. Provide --t5-dir.")
     if not args.t5_dir:
-        raise SystemExit("--t5-dir is required. Provide the path to the pretrained model (e.g. pretrained_weights/text_encoder/wan22_ti2v_5b).")
+        raise SystemExit("--t5-dir is required. Provide the path to the pretrained model (e.g. pretrained_weights/WAN22).")
     tokenizer, text_encoder = load_text_encoder(args.t5_dir, device, dtype)
 
     # Load anchor encoder based on teacher type.
@@ -1771,12 +1632,12 @@ def run_evaluation(args):
     else:
         dino_model = load_dino_encoder(args.dino_model, device, dtype)
         vjepa_model = None
-
     compiled_anchor = configure_compiled_inference(model, vjepa_model or dino_model, args, device)
     if teacher_type == "vjepa":
         vjepa_model = compiled_anchor
     else:
         dino_model = compiled_anchor
+
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.suite]()
     num_tasks = task_suite.n_tasks
@@ -1804,6 +1665,7 @@ def run_evaluation(args):
     out_dir = Path(args.out_dir)
     suite_dir = out_dir / args.suite
     suite_dir.mkdir(parents=True, exist_ok=True)
+    _write_eval_settings(args, suite_dir, replan_steps)
     video_dir = suite_dir / "videos"
     if args.save_video:
         video_dir.mkdir(parents=True, exist_ok=True)
@@ -1848,9 +1710,7 @@ def run_evaluation(args):
     overall_total = 0
     for task_id in tqdm(range(task_start, task_end), desc=args.suite):
         task = task_suite.get_task(task_id)
-        task_description = _resolve_task_description(
-            task, dataset_descriptions, suite_name=args.suite, task_id=task_id,
-            description_source=args.description_source, prompt_mapping_path=args.prompt_map)
+        task_description = _resolve_task_description(task, dataset_descriptions, description_source=args.description_source)
         requested_episode_indices = list(episode_indices)
         existing_episode_outcomes = {}
         existing_result_summary = None
@@ -1888,7 +1748,7 @@ def run_evaluation(args):
                     f"run remaining {len(requested_episode_indices)}"
                 )
 
-        init_states = task_suite.get_task_init_states(task_id)
+        init_states = load_task_init_states(task)
         while len(init_states) < episode_end:
             init_states = np.concatenate([init_states, init_states], axis=0)
 
@@ -1968,11 +1828,14 @@ def run_evaluation(args):
 # ──────────────────────────────────────────────────────────────────────────────
 
 def build_arg_parser():
-    parser = argparse.ArgumentParser(description="Evaluate SemanticFastWAM on LIBERO")
+    parser = argparse.ArgumentParser(description="Evaluate Copper-Policy on LIBERO", allow_abbrev=False)
+    parser.add_argument("--compile-inference", action="store_true", help="Compile tensor stages without CUDA Graph replay")
+    parser.add_argument("--no-compile", action="store_false", dest="compile_inference")
+    parser.set_defaults(compile_inference=True)
     parser.add_argument("--ckpt", required=True, help="Checkpoint path (.pt)")
     parser.add_argument(
-        "--config-name", default="config_libero_train",
-        help="Config key in VA_CONFIGS (default: config_libero_train)"
+        "--config-name", default=os.environ.get("CONFIG_NAME", "iclr_libero_base"),
+        help="Config key in VA_CONFIGS"
     )
     parser.add_argument(
         "--suite", default="libero_spatial", choices=ALL_SUITES,
@@ -1991,30 +1854,26 @@ def build_arg_parser():
         choices=["mapping", "dataset", "benchmark"],
         default="mapping",
         help=(
-            "Where to read task descriptions from. 'mapping' uses the bundled "
-            "benchmark-to-training prompt map, falling back to benchmark language. "
+            "'mapping' matches benchmark text to the bundled training instructions. "
             "'dataset' uses <dataset-task-root>/<suite>_no_noops_lerobot/meta/tasks.jsonl "
             "and maps by task name; 'benchmark' uses LIBERO task.language."
         ),
     )
-    parser.add_argument("--prompt-map", default=str(ROOT / "inference/libero_prompt_mapping.json"),
-                        help="Portable task-to-training prompt map used by --description-source=mapping")
     parser.add_argument(
         "--dataset-task-root",
-        default=os.environ.get("COPPER_LIBERO_DATASET", "lerobot/datasets_libero"),
+        default=os.environ.get("DATASET_DIR", "data/libero"),
         help="Root containing per-suite LeRobot metadata used when --description-source=dataset.",
     )
-    parser.add_argument("--num-trials", type=int, default=50, help="Episodes per task")
-    parser.add_argument("--num-inference-steps", type=int, default=10, help="Flow matching steps")
-    parser.add_argument("--no-compile", action="store_true", help="Disable compilation of inference tensor stages")
+    parser.add_argument("--num-trials", type=int, default=5, help="Episodes per task")
+    parser.add_argument("--num-inference-steps", type=int, default=20, help="Flow matching steps")
     parser.add_argument(
         "--seed",
         type=int,
-        default=7,
+        default=None,
         help="Optional fixed action-noise seed for each replan, matching FastWAM-style deterministic inference",
     )
     parser.add_argument(
-        "--replan-steps", type=int, default=10,
+        "--replan-steps", type=int, default=0,
         help="Actions to execute per inference call (0 = auto = action_per_frame)"
     )
     parser.add_argument("--num-steps-wait", type=int, default=30, help="Warm-up no-op steps")
@@ -2071,7 +1930,7 @@ def build_arg_parser():
         help="Clip normalized action outputs before denormalization, matching training target clipping.",
     )
     parser.add_argument("--no-action-clip", action="store_true", help="Disable normalized action clipping")
-    parser.add_argument("--out-dir", default="outputs/eval", help="Output directory")
+    parser.add_argument("--out-dir", required=True, help="Worker output directory assigned by eval.sh")
     parser.add_argument(
         "--result-tag",
         default=None,
@@ -2106,14 +1965,13 @@ def build_arg_parser():
         action="store_true",
         help=(
             "Keep the proprio token enabled, but replace the normalized proprio vector with zeros. "
-            "Keep the proprio token while supplying zeros."
+            "This matches training with proprio_dropout_prob=1.0 better than --no-proprio."
         ),
     )
     parser.add_argument(
-        "--t5-dir", default=None,
-        help="Path to T5 text encoder dir (e.g. pretrained_weights/text_encoder/wan22_ti2v_5b)"
+        "--t5-dir", default="pretrained_weights/WAN22",
+        help="Path to T5 text encoder dir (e.g. pretrained_weights/WAN22)"
     )
-    parser.add_argument("--no-text", action="store_true", help="Disable text conditioning")
     parser.add_argument(
         "--dino-model", default="facebook/dinov2-with-registers-large",
         help="HuggingFace model name for frozen DINO anchor encoder (default: facebook/dinov2-with-registers-large)"
@@ -2164,9 +2022,6 @@ def build_arg_parser():
 
 def main():
     args = build_arg_parser().parse_args()
-    if benchmark is None or OffScreenRenderEnv is None:
-        raise RuntimeError("LIBERO import failed; check simulator dependencies and PYTHONPATH. "
-                           f"Original error: {LIBERO_IMPORT_ERROR}") from LIBERO_IMPORT_ERROR
     run_evaluation(args)
 
 

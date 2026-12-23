@@ -28,15 +28,54 @@ class WanContinuousFlowMatchScheduler:
         self.num_train_timesteps = int(num_train_timesteps)
         self.shift = float(shift)
         self.eps = float(eps)
+        self._y_min, self._weight_norm_const = self._precompute_training_weight_stats()
 
     @staticmethod
     def _phi(u: torch.Tensor, shift: float) -> torch.Tensor:
         return shift * u / (1.0 + (shift - 1.0) * u)
 
+    def _precompute_training_weight_stats(self) -> tuple[float, float]:
+        steps = self.num_train_timesteps
+        u_grid = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float64)[:-1]
+        t_grid = self._phi(u_grid, self.shift) * float(steps)
+        y_grid = torch.exp(-2.0 * ((t_grid - (steps / 2.0)) / steps) ** 2)
+        y_min = float(y_grid.min().item())
+        y_shifted_grid = y_grid - y_min
+        norm_const = float(y_shifted_grid.mean().item())
+        return y_min, norm_const
 
+    def sample_training_t(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if batch_size <= 0:
+            raise ValueError(f"`batch_size` must be positive, got {batch_size}")
+        u = torch.rand((batch_size,), device=device, dtype=torch.float32)
+        sigma = self._phi(u, self.shift)
+        timestep = sigma * float(self.num_train_timesteps)
+        return timestep.to(dtype=dtype)
 
+    def training_weight(self, timestep: torch.Tensor) -> torch.Tensor:
+        t = timestep.to(dtype=torch.float32)
+        steps = float(self.num_train_timesteps)
+        y = torch.exp(-2.0 * ((t - (steps / 2.0)) / steps) ** 2)
+        y_shifted = y - self._y_min
+        weight = y_shifted / (self._weight_norm_const + self.eps)
+        if weight.numel() == 1:
+            return weight.reshape(())
+        return weight
 
+    def add_noise(self, original_samples: torch.Tensor, noise: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        sigma = (timestep / float(self.num_train_timesteps)).to(
+            original_samples.device, dtype=original_samples.dtype
+        )
+        if sigma.ndim == 0:
+            return (1 - sigma) * original_samples + sigma * noise
+        while sigma.ndim < original_samples.ndim:
+            sigma = sigma.unsqueeze(-1)
+        return (1 - sigma) * original_samples + sigma * noise
 
+    @staticmethod
+    def training_target(sample: torch.Tensor, noise: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        del timestep
+        return noise - sample
 
     def build_inference_schedule(
         self,
@@ -84,11 +123,18 @@ class SemanticMoTConfig:
     # If True: future dense branch includes register tokens as input/output.
     keep_registers: bool
     # If False and keep_registers=True: registers are present in the future dense stream,
+    # but are excluded from dense_loss. This is the "drop register loss" mode.
+    compute_register_loss: bool
 
+    lambda_action: float
+    lambda_dense: float
+    lambda_cls: float
     dropout: float
     eps: float
     flow_eps: float
+    flow_logit_normal_std: float
     use_gradient_checkpointing: bool
+    gradient_checkpointing_interval: int = 1
 
     flow_shift: float = 5.0
     flow_num_train_timesteps: int = 1000
@@ -97,9 +143,10 @@ class SemanticMoTConfig:
     future_pool_size: int = 1
     future_semantic_steps: Optional[int] = None
     action_frame_ratio: Optional[float] = None
+    # Training-Time Real-Time Chunking (RTC). A non-zero delay trains the
     # policy to continue a chunk after a prefix has already been committed.
-    use_runtime_current_vjepa_anchor: bool = False
-    vjepa_model_name_or_path: Optional[str] = None
+    rtc_training_max_delay: int = 0
+    rtc_training_delay_min: int = 0
     per_view_image_sizes: Optional[Tuple[Tuple[int, int], ...]] = None
 
     hidden_dim: Optional[int] = None
@@ -115,6 +162,7 @@ class SemanticMoTConfig:
     teacher_latent_norm_enabled: bool = True
     proprio_dim: Optional[int] = None
     proprio_injection_mode: str = "context"  # action_prefix | context | none
+    proprio_dropout_prob: float = 0.2
     # Match original FastWAM's shared [language; proprio] cross-attention
     # context. Disabled by default so existing checkpoints/configs preserve
     # the action-only proprio routing.
@@ -131,56 +179,30 @@ class SemanticMoTConfig:
     compact_use_cached: bool = True
     compact_num_tokens: int = 8
     compact_dim: int = 384
-    compact_proj_dim: int = 0  # if > 0, add MLP projector compact_dim -> compact_proj_dim
-    compact_proj_hidden_mult: int = 2  # hidden multiplier for the MLP projector
     compact_depth: int = 2
     compact_num_heads: int = 6
     compact_head_dim: int = 64
     compact_mlp_ratio: float = 4.0
     compact_dropout: float = 0.0
     compact_norm_output: bool = True
-    compact_pool_views: bool = False
-    compact_all_global: bool = True
-    compact_token_layout: str = "all_global"  # all_global | spatial_global
-    compact_token_scope: str = "merged_views"  # merged_views | hybrid
-    compact_spatial_h_tokens: int = 0
-    compact_spatial_v_tokens: int = 0
-    compact_global_tokens: int = 0
-    compact_view_global_tokens: Optional[Tuple[int, ...]] = None
-    compact_spatial_view_indices: Optional[Tuple[int, ...]] = None
-    compact_spatial_mode: str = "axis_spatial"  # axis_spatial | v_anchor
     compact_spatial_band_rows: int = 2
     compact_spatial_band_cols: int = 2
-    compact_use_abs_pos_embed: bool = False
-    compact_use_fourier_film_pos: bool = False
-    compact_fourier_num_bands: int = 8
-    compact_fourier_include_local_xy: bool = True
-    compact_fourier_include_global_xy: bool = True
-    compact_fourier_include_view_embed: bool = True
-    compact_fourier_film_init_scale: float = 0.0
-    compact_conditioning_mode: str = "none"  # none | patch_motivation_key
     compact_conditioning_dim: Optional[int] = None
-    compact_conditioning_use_patch_logit_bias: bool = False
     # Spatial grounding (Phase 2) — attention-mode + writeback
-    compact_use_attn_spatial_writeback: bool = False
-    compact_attention_mode: str = "standard"        # "standard" | "competitive"
-    compact_competitive_temperature: float = 1.0
-    compact_competitive_eps: float = 1e-6
-    compact_spatial_writeback_hidden_mult: int = 4
-    compact_spatial_writeback_init_scale: float = 0.0
-    compact_spatial_writeback_detach_attn: bool = False
-    compact_spatial_moment_mode: str = "view_center_spread"
     compact_core_tokens: int = 8
+    compact_use_ema: bool = True
+    compact_ema_decay: float = 0.996
+    compact_ema_update_every: int = 1
+    enable_future_loss: bool = True
     enable_compact_future: bool = True
+    lambda_compact_future: float = 0.1
+    compact_detach_future_target: bool = True
+    compact_detach_now_encoder: bool = True
     compact_action_uses_all_tokens: bool = True
     compact_future_uses_core_tokens: bool = True
-    learnable_compact_vision_encoder: bool = False
-    compact_dino_model_name_or_path: str = "facebook/dinov2-with-registers-large"
-    use_abstract_anchor_tokens: bool = True
-    current_spatial_mode: str = "off"  # off | sampled | full
-    mot_structure_mode: str = "fastwam"  # fastwam | fastwam_joint
+    compact_future_target_pool_mode: str = "mean"
     default_joint_future_denoising: Optional[bool] = None
-    action_attends_future_video: Optional[bool] = None  # None => follow mot_structure_mode; True/False => override
+    action_attends_future_video: Optional[bool] = None
     # Let future/video queries read the current-frame spatial branch V_t.
     # False preserves the original strict FastWAM routing.
     future_video_attends_current_spatial: bool = False
@@ -189,7 +211,6 @@ class SemanticMoTConfig:
     grid_sampler_global_canvas: bool = False
     grid_sampler_share_coord_head: bool = False
     grid_sampler_coord_embed: bool = True
-    learnable_spatial_vision_encoder: bool = False
     current_spatial_dino_model_name_or_path: str = "facebook/dinov2-with-registers-large"
     # Reproduce the pre-per-view-geometry DINO execution: stack all views into
     # one B*V batch. This changes BF16 attention numerics and is kept opt-in.
@@ -221,6 +242,19 @@ class SemanticMoTConfig:
                 raise ValueError(
                     f"action_frame_ratio must be positive when set, got {cfg.action_frame_ratio}"
                 )
+        cfg.rtc_training_max_delay = int(cfg.rtc_training_max_delay)
+        cfg.rtc_training_delay_min = int(cfg.rtc_training_delay_min)
+        action_horizon = int(cfg.future_blocks) * int(cfg.action_per_frame)
+        if cfg.rtc_training_max_delay < 0 or cfg.rtc_training_max_delay >= action_horizon:
+            raise ValueError(
+                "rtc_training_max_delay must be in [0, action_horizon), "
+                f"got {cfg.rtc_training_max_delay} for action_horizon={action_horizon}"
+            )
+        if not 0 <= cfg.rtc_training_delay_min <= cfg.rtc_training_max_delay:
+            raise ValueError(
+                "rtc_training_delay_min must be in [0, rtc_training_max_delay], "
+                f"got min={cfg.rtc_training_delay_min}, max={cfg.rtc_training_max_delay}"
+            )
         cfg.action_mlp_ratio = float(
             cfg.action_mlp_ratio
             if cfg.action_mlp_ratio is not None
@@ -256,224 +290,36 @@ class SemanticMoTConfig:
                 )
             cfg.used_action_channel_ids = used_ids
 
-        mode = str(cfg.current_spatial_mode or "").strip().lower()
-        if not mode:
-            mode = "off"
-        if mode not in {"off", "sampled", "full"}:
-            raise ValueError(
-                f"Unsupported current_spatial_mode={cfg.current_spatial_mode!r}. Expected one of: off, sampled, full."
-            )
-        cfg.current_spatial_mode = mode
-
-        legacy_layout = str(cfg.compact_token_layout or "").strip().lower()
-        if legacy_layout and legacy_layout not in {
-            "all_global",
-            "global",
-            "global_only",
-            "spatial_global",
-            "spatial+global",
-            "hv_global",
-            "axis_global",
-        }:
-            raise ValueError(
-                f"Unsupported compact_token_layout={cfg.compact_token_layout!r}. "
-                "Expected one of: all_global, spatial_global."
-            )
-
-        cfg.compact_all_global = bool(cfg.compact_all_global)
-        if legacy_layout:
-            cfg.compact_all_global = legacy_layout in {"all_global", "global", "global_only"}
-        cfg.compact_token_layout = "all_global" if cfg.compact_all_global else "spatial_global"
-
-        token_scope = str(cfg.compact_token_scope or "").strip().lower()
-        if cfg.compact_token_layout == "all_global":
-            if token_scope in {"", "merged", "merged_views", "cross_view"}:
-                token_scope = "merged_views"
-            else:
-                raise ValueError(
-                    f"Unsupported compact_token_scope={cfg.compact_token_scope!r} for all_global layout. "
-                    "Expected: merged_views."
-                )
-        else:
-            if token_scope in {"", "hybrid"}:
-                token_scope = "hybrid"
-            elif token_scope in {"shared", "shared_views", "cross_view_shared"}:
-                token_scope = "shared_views"
-            else:
-                raise ValueError(
-                    f"Unsupported compact_token_scope={cfg.compact_token_scope!r} for spatial_global layout. "
-                    "Expected: hybrid or shared_views."
-                )
-        cfg.compact_token_scope = token_scope
-
-        conditioning_mode = str(cfg.compact_conditioning_mode or "").strip().lower()
-        if conditioning_mode in {"", "none", "off", "disabled"}:
-            conditioning_mode = "none"
-        elif conditioning_mode in {"patch_motivation_key", "patch_motivation", "task_key"}:
-            conditioning_mode = "patch_motivation_key"
-        else:
-            raise ValueError(
-                f"Unsupported compact_conditioning_mode={cfg.compact_conditioning_mode!r}. "
-                "Expected one of: none, patch_motivation_key."
-            )
-        cfg.compact_conditioning_mode = conditioning_mode
         if cfg.compact_conditioning_dim is None:
             cfg.compact_conditioning_dim = int(cfg.text_dim)
-        else:
-            cfg.compact_conditioning_dim = int(cfg.compact_conditioning_dim)
-        cfg.compact_conditioning_use_patch_logit_bias = bool(cfg.compact_conditioning_use_patch_logit_bias)
-        spatial_mode = str(cfg.compact_spatial_mode or "").strip().lower()
-        if spatial_mode in {"", "axis", "axis_spatial", "7v7h", "hv", "h_v"}:
-            spatial_mode = "axis_spatial"
-        elif spatial_mode in {"v", "v_anchor", "v-anchor"}:
-            spatial_mode = "v_anchor"
-        else:
-            raise ValueError(
-                f"Unsupported compact_spatial_mode={cfg.compact_spatial_mode!r}. "
-                "Expected one of: axis_spatial, v_anchor."
-            )
-        cfg.compact_spatial_mode = spatial_mode
-
-        band_rows = int(cfg.compact_spatial_band_rows or 0)
-        band_cols = int(cfg.compact_spatial_band_cols or 0)
-        if band_rows <= 0 or band_cols <= 0:
-            raise ValueError(
-                "compact_spatial_band_rows and compact_spatial_band_cols must be positive, "
-                f"got rows={band_rows}, cols={band_cols}"
-            )
-        cfg.compact_spatial_band_rows = band_rows
-        cfg.compact_spatial_band_cols = band_cols
-
-        per_view_image_sizes = tuple(tuple(int(v) for v in size) for size in cfg.per_view_image_sizes)
-        per_view_grid_sizes = tuple(
-            (image_h // int(cfg.image_patch_size), image_w // int(cfg.image_patch_size))
-            for image_h, image_w in per_view_image_sizes
+        cfg.compact_spatial_band_rows = int(cfg.compact_spatial_band_rows)
+        cfg.compact_spatial_band_cols = int(cfg.compact_spatial_band_cols)
+        if min(cfg.compact_spatial_band_rows, cfg.compact_spatial_band_cols) <= 0:
+            raise ValueError("Compactor spatial band sizes must be positive")
+        patch = int(cfg.image_patch_size)
+        rows, cols = cfg.compact_spatial_band_rows, cfg.compact_spatial_band_cols
+        cfg.compact_num_tokens = sum(
+            (height // patch + rows - 1) // rows + (width // patch + cols - 1) // cols
+            for height, width in cfg.per_view_image_sizes
         )
+        cfg.compact_core_tokens = cfg.compact_num_tokens
 
-        global_tokens = int(cfg.compact_global_tokens or 0)
-        if global_tokens <= 0 and cfg.compact_token_layout == "all_global":
-            fallback_global_tokens = int(cfg.compact_num_tokens or 0)
-            if fallback_global_tokens <= 0:
-                fallback_global_tokens = 8
-            global_tokens = fallback_global_tokens
-        cfg.compact_global_tokens = global_tokens
+        cfg.default_joint_future_denoising = bool(cfg.default_joint_future_denoising)
+        cfg.action_attends_future_video = bool(cfg.action_attends_future_video)
 
-        if cfg.compact_token_layout == "spatial_global":
-            if cfg.compact_view_global_tokens is None:
-                view_global_tokens = tuple(0 for _ in range(int(cfg.num_views)))
-            else:
-                view_global_tokens = tuple(int(v) for v in cfg.compact_view_global_tokens)
-                if len(view_global_tokens) != int(cfg.num_views):
-                    raise ValueError(
-                        "compact_view_global_tokens must provide one entry per view, "
-                        f"got {len(view_global_tokens)} for num_views={cfg.num_views}."
-                    )
-                if any(v < 0 for v in view_global_tokens):
-                    raise ValueError(
-                        f"compact_view_global_tokens must be non-negative, got {view_global_tokens}."
-                    )
-            cfg.compact_view_global_tokens = view_global_tokens
+        cfg.enable_future_loss = bool(cfg.enable_future_loss)
+        cfg.enable_compact_future = bool(cfg.enable_future_loss)
+        if not cfg.enable_future_loss:
+            cfg.compact_use_ema = False
 
-            if cfg.compact_spatial_view_indices is None:
-                spatial_view_indices = tuple(range(int(cfg.num_views)))
-            else:
-                spatial_view_indices = tuple(int(v) for v in cfg.compact_spatial_view_indices)
-                if len(set(spatial_view_indices)) != len(spatial_view_indices):
-                    raise ValueError(
-                        f"compact_spatial_view_indices must be unique, got {spatial_view_indices}."
-                    )
-                invalid_views = [v for v in spatial_view_indices if v < 0 or v >= int(cfg.num_views)]
-                if invalid_views:
-                    raise ValueError(
-                        "compact_spatial_view_indices contains out-of-range ids "
-                        f"{invalid_views} for num_views={cfg.num_views}."
-                    )
-            cfg.compact_spatial_view_indices = spatial_view_indices
-
-            derived_h_tokens_per_view = tuple(
-                (grid_h + cfg.compact_spatial_band_rows - 1) // cfg.compact_spatial_band_rows
-                for grid_h, _grid_w in per_view_grid_sizes
-            )
-            derived_v_tokens_per_view = tuple(
-                (grid_w + cfg.compact_spatial_band_cols - 1) // cfg.compact_spatial_band_cols
-                for _grid_h, grid_w in per_view_grid_sizes
-            )
-            explicit_h_tokens = int(cfg.compact_spatial_h_tokens or 0)
-            explicit_v_tokens = int(cfg.compact_spatial_v_tokens or 0)
-            if len(set(per_view_grid_sizes)) == 1:
-                derived_h_tokens = int(derived_h_tokens_per_view[0])
-                derived_v_tokens = int(derived_v_tokens_per_view[0])
-                if explicit_h_tokens not in {0, derived_h_tokens}:
-                    raise ValueError(
-                        "compact_spatial_h_tokens must match the band-derived token count. "
-                        f"Expected {derived_h_tokens}, got {explicit_h_tokens}."
-                    )
-                if explicit_v_tokens not in {0, derived_v_tokens}:
-                    raise ValueError(
-                        "compact_spatial_v_tokens must match the band-derived token count. "
-                        f"Expected {derived_v_tokens}, got {explicit_v_tokens}."
-                    )
-                cfg.compact_spatial_h_tokens = derived_h_tokens
-                cfg.compact_spatial_v_tokens = derived_v_tokens
-            else:
-                if cfg.compact_token_scope == "shared_views":
-                    raise ValueError(
-                        "compact_token_scope='shared_views' is not supported with heterogeneous per_view_image_sizes."
-                    )
-                if explicit_h_tokens or explicit_v_tokens:
-                    raise ValueError(
-                        "compact_spatial_h_tokens / compact_spatial_v_tokens must be 0 when per-view grids differ. "
-                        "Use the derived per-view band layout instead."
-                    )
-                cfg.compact_spatial_h_tokens = 0
-                cfg.compact_spatial_v_tokens = 0
-            if cfg.compact_spatial_mode == "axis_spatial":
-                per_view_spatial_tokens = tuple(
-                    int(h_tokens) + int(v_tokens)
-                    for h_tokens, v_tokens in zip(derived_h_tokens_per_view, derived_v_tokens_per_view)
-                )
-            else:
-                per_view_spatial_tokens = tuple(int(v_tokens) for v_tokens in derived_v_tokens_per_view)
-            per_view_global_total = sum(cfg.compact_view_global_tokens)
-            if cfg.compact_token_scope == "shared_views":
-                cfg.compact_num_tokens = int(per_view_spatial_tokens[0]) + int(cfg.compact_global_tokens) + per_view_global_total
-            else:
-                cfg.compact_num_tokens = (
-                    sum(int(per_view_spatial_tokens[view_idx]) for view_idx in cfg.compact_spatial_view_indices)
-                    + int(cfg.compact_global_tokens)
-                    + per_view_global_total
-                )
-        else:
-            cfg.compact_spatial_h_tokens = int(cfg.compact_spatial_h_tokens or 0)
-            cfg.compact_spatial_v_tokens = int(cfg.compact_spatial_v_tokens or 0)
-            cfg.compact_view_global_tokens = None
-            cfg.compact_spatial_view_indices = None
-            cfg.compact_num_tokens = int(cfg.compact_global_tokens)
-            if cfg.compact_num_tokens <= 0:
-                raise ValueError(f"compact_num_tokens must be positive, got {cfg.compact_num_tokens}")
-        cfg.compact_core_tokens = int(cfg.compact_num_tokens)
-
-        mot_structure_mode = str(cfg.mot_structure_mode or "").strip().lower()
-        if mot_structure_mode in {"", "fastwam"}:
-            mot_structure_mode = "fastwam"
-        elif mot_structure_mode in {"fastwam_joint", "joint", "joint_denoise"}:
-            mot_structure_mode = "fastwam_joint"
-        else:
+        compact_pool_mode = str(cfg.compact_future_target_pool_mode or "").strip().lower()
+        if compact_pool_mode not in {"mean", "last"}:
             raise ValueError(
-                f"Unsupported mot_structure_mode={cfg.mot_structure_mode!r}. "
-                "Expected one of: fastwam, fastwam_joint."
+                "Unsupported compact_future_target_pool_mode="
+                f"{cfg.compact_future_target_pool_mode!r}. "
+                "Expected one of: mean, last."
             )
-        cfg.mot_structure_mode = mot_structure_mode
-        if cfg.default_joint_future_denoising is None:
-            cfg.default_joint_future_denoising = mot_structure_mode == "fastwam_joint"
-        else:
-            cfg.default_joint_future_denoising = bool(cfg.default_joint_future_denoising)
-        if cfg.action_attends_future_video is None:
-            cfg.action_attends_future_video = mot_structure_mode == "fastwam_joint"
-        else:
-            cfg.action_attends_future_video = bool(cfg.action_attends_future_video)
-
-        cfg.enable_compact_future = bool(cfg.enable_compact_future)
+        cfg.compact_future_target_pool_mode = compact_pool_mode
 
         proprio_mode = str(cfg.proprio_injection_mode or "").strip().lower()
         if proprio_mode in {"", "action", "prefix", "action_prefix"}:
@@ -494,10 +340,12 @@ class ContinuousFlowMatcher(nn.Module):
     def __init__(
         self,
         eps: float,
+        logit_normal_std: float = 1.0,  # kept only for old config compatibility
         shift: float = 5.0,
         num_train_timesteps: int = 1000,
     ):
         super().__init__()
+        del logit_normal_std
         self.scheduler = WanContinuousFlowMatchScheduler(
             num_train_timesteps=num_train_timesteps,
             shift=shift,
@@ -505,9 +353,18 @@ class ContinuousFlowMatcher(nn.Module):
         )
         self.num_train_timesteps = int(num_train_timesteps)
 
+    def sample_training_t(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        return self.scheduler.sample_training_t(batch_size, device, dtype)
 
+    def training_weight(self, timestep: torch.Tensor) -> torch.Tensor:
+        return self.scheduler.training_weight(timestep).to(dtype=timestep.dtype)
 
+    def add_noise(self, clean: torch.Tensor, noise: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        return self.scheduler.add_noise(clean, noise, timestep)
 
+    @staticmethod
+    def target(clean: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
+        return noise - clean
 
     def build_inference_schedule(
         self,
@@ -538,6 +395,7 @@ class SemanticFastWAM(nn.Module):
         self.enable_future_dense = bool(cfg.enable_future_dense)
         self.enable_future_cls = bool(cfg.enable_future_cls)
         self.anchor_keep_registers = bool(cfg.keep_registers)
+        self.compute_register_loss = False
 
         self.per_view_image_sizes = tuple((int(h), int(w)) for h, w in cfg.per_view_image_sizes)
         self.per_view_grid_sizes = []
@@ -680,6 +538,7 @@ class SemanticFastWAM(nn.Module):
             num_heads=cfg.num_heads,
             head_dim=cfg.head_dim,
             use_gradient_checkpointing=cfg.use_gradient_checkpointing,
+            gradient_checkpointing_interval=cfg.gradient_checkpointing_interval,
         )
         self.dit = self.mot
 
@@ -688,12 +547,14 @@ class SemanticFastWAM(nn.Module):
         self.action_head = nn.Linear(self.action_hidden_dim, cfg.action_dim)
         self.flow = ContinuousFlowMatcher(
             eps=cfg.flow_eps,
+            logit_normal_std=cfg.flow_logit_normal_std,
             shift=cfg.flow_shift,
             num_train_timesteps=cfg.flow_num_train_timesteps,
         )
 
         self.proprio_dim = cfg.proprio_dim if cfg.proprio_dim is not None else 0
         self.proprio_injection_mode = str(cfg.proprio_injection_mode)
+        self.proprio_dropout_prob = float(cfg.proprio_dropout_prob)
         if self.proprio_dim > 0 and self.proprio_injection_mode == "context":
             self.context_proprio_in = nn.Linear(self.proprio_dim, cfg.text_dim)
         else:
@@ -705,9 +566,9 @@ class SemanticFastWAM(nn.Module):
             self.action_proprio_in = None
             self.action_proprio_type_embed = None
 
-        # Match the old WAN/LingBot intent using this model's actual structure:
-        # time-conditioning MLPs plus each expert block's modulation and attention norms.
+        # FP32 covers time conditioning, expert modulation and attention norms.
         self._keep_in_fp32_modules = self._fp32_tensor_name_tokens()
+        self._fp32_grad_allreduce_modules = self._action_fp32_grad_allreduce_tokens()
 
         dino_spatial_mean, dino_spatial_scale = self._load_dino_spatial_norm(cfg)
         # Keep this tensor device-aligned with the model.  Moving it inside
@@ -716,6 +577,7 @@ class SemanticFastWAM(nn.Module):
         if dino_spatial_mean is None:
             dino_spatial_mean = torch.empty(0, dtype=torch.float32)
         # Keep teacher normalization in the state dict: deployment must not
+        # re-read the training dataset to reconstruct these values.
         self.register_buffer("_dino_spatial_mean", dino_spatial_mean, persistent=True)
         self.register_buffer(
             "_dino_spatial_scale",
@@ -723,22 +585,22 @@ class SemanticFastWAM(nn.Module):
             persistent=True,
         )
         # Deployment may replace this with a compiled callable.  Keep eager
+        # inference usable for training, tests, and non-compiled evaluation.
         self._action_denoise_step_fn = self._action_denoise_step
+        self._w_y_min, self._w_norm = self._precompute_weight_stats()
 
+    @staticmethod
+    def _precompute_weight_stats() -> tuple[float, float]:
+        # Gaussian bell exp(-2*(t-0.5)^2) precomputed stats for t in [0,1].
+        # Mirrors WAN 2.2 scheduler.training_weight(), adapted to unit-range t.
+        t_grid = torch.linspace(0.0, 1.0, 1000, dtype=torch.float64)
+        y_grid = torch.exp(-2.0 * (t_grid - 0.5).pow(2))
+        y_min = float(y_grid.min().item())
+        norm_const = float((y_grid - y_min).mean().item())
+        return y_min, norm_const
 
-
-    def _apply(self, fn, recurse: bool = True):
-        # Normalization statistics were plain FP32 tensors / a Python scalar in
-        # the original model. Keep their values when model.to(bfloat16) moves
-        # the learned weights: casting back to FP32 after rounding is lossy.
-        names = ("_dino_spatial_mean", "_dino_spatial_scale")
-        originals = {name: self._buffers.get(name) for name in names}
-        result = super()._apply(fn, recurse=recurse)
-        for name, original in originals.items():
-            converted = self._buffers.get(name)
-            if original is not None and converted is not None:
-                self._buffers[name] = original.to(device=converted.device, dtype=torch.float32)
-        return result
+    def _training_weight(self, t: torch.Tensor) -> torch.Tensor:
+        return self.flow.training_weight(t)
 
     @staticmethod
     def _runtime_compute_dtype(device: torch.device, fallback: torch.dtype) -> torch.dtype:
@@ -924,7 +786,6 @@ class SemanticFastWAM(nn.Module):
             "video_time_mlp",
             "action_time_mlp",
             "_dino_spatial_mean",
-            "_dino_spatial_scale",
         ]
         for expert_name in self.mot.expert_order:
             for layer_idx in range(self.mot.num_layers):
@@ -940,6 +801,20 @@ class SemanticFastWAM(nn.Module):
                 )
         return tuple(tokens)
 
+    def _action_fp32_grad_allreduce_tokens(self) -> tuple[str, ...]:
+        tokens = [
+            "action_context_proj",
+            "action_type_embed",
+            "action_in",
+            "action_time_mlp",
+            "action_head",
+            "mot.experts.action",
+        ]
+        if self.context_proprio_in is not None:
+            tokens.extend(("context_proprio_in",))
+        if self.action_proprio_in is not None:
+            tokens.extend(("action_proprio_in", "action_proprio_type_embed"))
+        return tuple(tokens)
 
     def apply_precision_policy(self) -> None:
         if not self._use_custom_fp32_precision():
@@ -969,6 +844,28 @@ class SemanticFastWAM(nn.Module):
             if isinstance(param, nn.Parameter):
                 param.data = param.data.to(dtype=torch.float32)
 
+    def video_parameter_ids(self) -> set[int]:
+        video_modules = [
+            # self.frozen_anchor_proj,
+            # self.video_context_proj,
+            # self.view_embed,
+            # self.token_type_embed,
+            # self.register_slot_embed,
+            # self.video_time_mlp,
+
+            self.future_dense_in,
+            self.future_cls_in,
+            self.mot.experts["video"],
+            self.dense_head,
+            self.cls_head,
+        ]
+        return {
+            id(param)
+            for module in video_modules
+            if module is not None
+            for param in module.parameters()
+            if param.requires_grad
+        }
 
     def _normalize_pixels(self, input_pixels):
         if not isinstance(input_pixels, (list, tuple)):
@@ -1043,6 +940,16 @@ class SemanticFastWAM(nn.Module):
     def _expand_action_channel_mask(self, batch_size: int, horizon: int, device: torch.device) -> torch.Tensor:
         return self.action_channel_mask.to(device=device).view(1, 1, self.action_dim).expand(batch_size, horizon, -1)
 
+    def _normalize_teacher(self, x: Optional[torch.Tensor], expect_last_dim: int):
+        if x is None:
+            return None
+        if x.ndim == 3:
+            x = x.unsqueeze(0)
+        if x.ndim != 4:
+            raise ValueError(f"Teacher tensor must be [B,T,N,D] or [T,N,D], got {tuple(x.shape)}")
+        if x.shape[-1] != expect_last_dim:
+            raise ValueError(f"Teacher dim mismatch: expected {expect_last_dim}, got {x.shape[-1]}")
+        return x
 
     def _normalize_anchor_dino(
         self,
@@ -1189,11 +1096,59 @@ class SemanticFastWAM(nn.Module):
             raise ValueError(f"proprio must be [B, {self.proprio_dim}], got {tuple(p.shape)}")
         if p.shape[0] != batch_size:
             raise ValueError(f"proprio batch mismatch: expected {batch_size}, got {p.shape[0]}")
+        if self.training and self.proprio_dropout_prob > 0.0:
+            keep = (torch.rand((batch_size, 1), device=device) >= self.proprio_dropout_prob).to(dtype=p.dtype)
+            p = p * keep
         return p
 
 
+    def _select_dense_teacher_tokens(self, dense_target: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if dense_target is None:
+            return None
+        if dense_target.shape[2] == self.dense_tokens_per_step:
+            return dense_target
+        raise ValueError(
+            "Future semantic target must already be spatial-only and match "
+            f"[num_views * num_spatial_tokens] = {self.dense_tokens_per_step}, got {dense_target.shape[2]}. "
+            "Pass `dino_spatial` from the dataset instead of a regs+spatial dense bundle."
+        )
 
 
+    def _dense_loss_token_mask(
+        self,
+        batch_size: int,
+        future_steps: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a [B,T,N_dense] boolean mask for tokens included in dense loss.
+
+        Modes:
+        - keep_registers=False:
+          registers are not present in the future dense stream; all remaining spatial tokens are valid.
+        - keep_registers=True and compute_register_loss=True:
+          registers are present and included in dense loss.
+        - keep_registers=True and compute_register_loss=False:
+          registers are present as future tokens, but excluded from dense loss.
+        """
+        if (not self.keep_registers) or self.compute_register_loss or self.num_register_tokens == 0:
+            return torch.ones(
+                batch_size,
+                future_steps,
+                self.dense_tokens_per_step,
+                device=device,
+                dtype=torch.bool,
+            )
+
+        per_step = []
+        for _view_idx in range(self.num_views):
+            per_step.append(torch.zeros(self.num_register_tokens, device=device, dtype=torch.bool))
+            per_step.append(torch.ones(self.per_view_spatial_tokens[_view_idx], device=device, dtype=torch.bool))
+        mask = torch.cat(per_step, dim=0)
+        if mask.numel() != self.dense_tokens_per_step:
+            raise ValueError(
+                f"dense loss mask length mismatch: expected {self.dense_tokens_per_step}, got {mask.numel()}"
+            )
+        return mask.view(1, 1, -1).expand(batch_size, future_steps, -1)
 
 
     def _build_anchor_tokens(
@@ -1554,6 +1509,28 @@ class SemanticFastWAM(nn.Module):
         t_emb = sinusoidal_embedding_1d(self.action_hidden_dim, token_timestep.reshape(-1), out_dtype=torch.float32)
         return self._forward_module_fp32(self.action_time_mlp, t_emb).view(batch_size, token_timestep.shape[1], -1)
 
+    def _sample_rtc_training_prefix(
+        self,
+        *,
+        batch_size: int,
+        horizon: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return committed-prefix lengths and per-action prefix masks."""
+        max_delay = min(int(self.config.rtc_training_max_delay), int(horizon) - 1)
+        min_delay = int(self.config.rtc_training_delay_min)
+        if max_delay <= 0:
+            delays = torch.zeros(batch_size, device=device, dtype=torch.long)
+        else:
+            delays = torch.randint(
+                min_delay,
+                max_delay + 1,
+                (batch_size,),
+                device=device,
+                dtype=torch.long,
+            )
+        positions = torch.arange(horizon, device=device, dtype=torch.long).unsqueeze(0)
+        return delays, positions < delays.unsqueeze(1)
 
     def _video_token_time_mod(
         self,
@@ -1587,6 +1564,311 @@ class SemanticFastWAM(nn.Module):
             )
         return outputs
 
+    def training_loss(
+        self,
+        input_pixels,
+        anchor_dino_cls: torch.Tensor,
+        anchor_dino_spatial: torch.Tensor,
+        actions: torch.Tensor,
+        anchor_dino_registers: Optional[torch.Tensor] = None,
+        dino_spatial: Optional[torch.Tensor] = None,
+        dino_dense: Optional[torch.Tensor] = None,
+        dino_cls: Optional[torch.Tensor] = None,
+        actions_mask: Optional[torch.Tensor] = None,
+        action_is_pad: Optional[torch.Tensor] = None,
+        teacher_is_pad: Optional[torch.Tensor] = None,
+        teacher_frame_offsets: Optional[torch.Tensor] = None,
+        context: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
+        proprio: Optional[torch.Tensor] = None,
+    ):
+        input_pixels = self._normalize_pixels(input_pixels)
+        device = input_pixels[0].device
+        dtype = self._runtime_compute_dtype(device, input_pixels[0].dtype)
+        flow_dtype = torch.float32
+        batch_size = input_pixels[0].shape[0]
+        anchor_tokens, anchor_meta = self._build_anchor_tokens(
+            input_pixels,
+            anchor_dino_cls=anchor_dino_cls.to(device=device, dtype=flow_dtype),
+            anchor_dino_registers=(
+                anchor_dino_registers.to(device=device, dtype=flow_dtype)
+                if anchor_dino_registers is not None
+                else None
+            ),
+            anchor_dino_spatial=anchor_dino_spatial.to(device=device, dtype=flow_dtype),
+        )
+        video_ctx, action_ctx, video_cross_attn_mask, action_cross_attn_mask = self._normalize_context(context, context_mask, device, dtype, proprio=proprio)
+
+        action_clean = self._normalize_action_chunk(actions).to(device=device, dtype=flow_dtype)
+        horizon = action_clean.shape[1]
+        action_valid = self._normalize_action_mask(action_is_pad, batch_size, horizon, device)
+        action_feature_valid = self._normalize_action_feature_mask(
+            actions_mask,
+            batch_size=batch_size,
+            horizon=horizon,
+            action_dim=action_clean.shape[-1],
+            device=device,
+        )
+        action_feature_valid = action_feature_valid & self._expand_action_channel_mask(batch_size, horizon, device)
+        action_input_valid = action_feature_valid & action_valid.unsqueeze(-1)
+        action_channel_mask_f = self._expand_action_channel_mask(batch_size, horizon, device).to(dtype=flow_dtype)
+        action_clean = action_clean * action_channel_mask_f
+
+        if dino_dense is not None:
+            raise ValueError(
+                "`dino_dense` is no longer accepted by SemanticFastWAM.training_loss. "
+                "Pass spatial-only future targets via `dino_spatial`."
+            )
+        dense_target = self._normalize_teacher(dino_spatial, self.teacher_dim)
+        dense_target = self._select_dense_teacher_tokens(dense_target)
+        dense_target = self._normalize_dino_spatial(dense_target)
+
+        cls_target = self._normalize_teacher(dino_cls, self.teacher_dim)
+        if cls_target is not None and cls_target.shape[2] == 0:
+            cls_target = None
+
+        future_steps = self.future_blocks
+        for target in (dense_target, cls_target):
+            if target is not None:
+                if target.ndim < 2:
+                    raise ValueError(f"Future semantic target must include a time dimension, got {tuple(target.shape)}")
+                future_steps = int(target.shape[1])
+                break
+        if dense_target is not None and cls_target is not None and int(dense_target.shape[1]) != int(cls_target.shape[1]):
+            raise ValueError(
+                "Future semantic target time dimensions must match: "
+                f"dense={tuple(dense_target.shape)}, cls={tuple(cls_target.shape)}"
+            )
+        if future_steps <= 0:
+            raise ValueError(f"future_steps must be positive, got {future_steps}")
+
+        teacher_valid = None
+        if teacher_is_pad is not None:
+            if teacher_is_pad.ndim == 1:
+                teacher_is_pad = teacher_is_pad.unsqueeze(0)
+            if teacher_is_pad.shape[1] != future_steps:
+                raise ValueError(
+                    "teacher_is_pad time dimension must match pooled future semantic targets: "
+                    f"teacher_is_pad={tuple(teacher_is_pad.shape)}, future_steps={future_steps}"
+                )
+            teacher_valid = ~teacher_is_pad.to(device=device, dtype=torch.bool)
+
+        if dense_target is not None:
+            dense_target = dense_target.to(device=device, dtype=flow_dtype)
+
+        if cls_target is not None:
+            cls_target = cls_target.to(device=device, dtype=flow_dtype)
+
+        # Sample timesteps independently for action and semantic (dense+cls) streams,
+        # following FastWAM's pattern of decoupled per-stream noise levels.
+        t_action = self.flow.sample_training_t(batch_size, device=device, dtype=flow_dtype)
+        t_semantic = self.flow.sample_training_t(batch_size, device=device, dtype=flow_dtype)
+
+        _rtc_delays, rtc_prefix_mask = self._sample_rtc_training_prefix(
+            batch_size=batch_size,
+            horizon=horizon,
+            device=device,
+        )
+        action_timestep = t_action.unsqueeze(1).expand(-1, horizon).clone()
+        # This flow scheduler uses t=0 for a clean action and t=T for noise.
+        action_timestep.masked_fill_(rtc_prefix_mask, 0.0)
+        action_noise = torch.randn_like(action_clean) * action_channel_mask_f
+        action_noisy = self.flow.add_noise(action_clean, action_noise, action_timestep) * action_channel_mask_f
+        action_target = self.flow.target(action_clean, action_noise) * action_channel_mask_f
+        action_input_valid = action_input_valid & (~rtc_prefix_mask).unsqueeze(-1)
+        action_tokens = self._build_action_tokens(action_noisy, proprio=proprio)
+
+        dense_noisy, dense_flow_target = None, None
+        if self.enable_future_dense:
+            if dense_target is None:
+                raise ValueError("enable_future_dense=True but dino_spatial is missing")
+            dense_noise = torch.randn_like(dense_target)
+            dense_noisy = self.flow.add_noise(dense_target, dense_noise, t_semantic)
+            dense_flow_target = self.flow.target(dense_target, dense_noise)
+
+        cls_noisy, cls_flow_target = None, None
+        if self.enable_future_cls:
+            if cls_target is None:
+                raise ValueError("enable_future_cls=True but dino_cls is missing")
+            cls_noise = torch.randn_like(cls_target)
+            cls_noisy = self.flow.add_noise(cls_target, cls_noise, t_semantic)
+            cls_flow_target = self.flow.target(cls_target, cls_noise)
+
+        future_video_tokens, future_slices = self._build_future_video_tokens(dense_noisy, cls_noisy)
+        anchor_freqs = self._build_anchor_video_freqs(
+            device,
+            anchor_cls_per_view=int(anchor_meta.get("anchor_cls_per_view", 1)),
+        )
+        if future_video_tokens is None:
+            video_tokens = anchor_tokens
+            video_freqs = anchor_freqs
+            future_video_len = 0
+        else:
+            has_future_cls = "cls" in future_slices
+            has_future_dense = "dense" in future_slices
+            video_tokens = torch.cat([anchor_tokens, future_video_tokens], dim=1)
+            future_freqs = self._build_future_video_freqs(
+                device,
+                future_steps,
+                include_cls=has_future_cls,
+                include_dense=has_future_dense,
+                future_frame_offsets=teacher_frame_offsets,
+            )
+            if future_freqs.shape[0] != future_video_tokens.shape[1]:
+                raise ValueError(
+                    "Future video token/frequency length mismatch: "
+                    f"tokens={future_video_tokens.shape[1]}, freqs={future_freqs.shape[0]}, "
+                    f"include_cls={has_future_cls}, include_dense={has_future_dense}, future_steps={future_steps}"
+                )
+            video_freqs = torch.cat([anchor_freqs, future_freqs], dim=0)
+            future_video_len = future_video_tokens.shape[1]
+        action_prefix_len = self._action_proprio_prefix_len()
+        action_freqs = self._build_action_freqs(action_tokens.shape[1], device, action_prefix_len=action_prefix_len)
+
+        self_mask = build_fastwam_style_joint_mask(
+            batch_size,
+            anchor_meta["anchor_total"],
+            future_video_len,
+            action_tokens.shape[1],
+            device,
+            action_prefix_len=action_prefix_len,
+            action_attends_future_video=self.config.action_attends_future_video,
+        )
+
+        video_tmod = self._video_token_time_mod(
+            t_semantic,
+            anchor_len=anchor_meta["anchor_total"],
+            future_video_len=future_video_len,
+        )
+        action_tmod = self._action_token_time_mod(
+            action_timestep,
+            action_body_len=horizon,
+            action_prefix_len=action_prefix_len,
+        )
+
+        outputs = self.mot(
+            expert_tokens={"video": video_tokens, "action": action_tokens},
+            expert_time_mod={"video": video_tmod, "action": action_tmod},
+            self_attn_mask=self_mask,
+            expert_freqs={"video": video_freqs, "action": action_freqs},
+            expert_context={"video": video_ctx, "action": action_ctx},
+            expert_context_mask={"video": video_cross_attn_mask, "action": action_cross_attn_mask},
+        )
+
+        action_pred = self._forward_module_fp32(self.action_head, outputs["action"][:, action_prefix_len:])
+        future_video_out = outputs["video"][:, anchor_meta["anchor_total"] :]
+        future_preds = self._decode_future_outputs(
+            future_video_out,
+            future_slices,
+            batch_size,
+            future_steps,
+        )
+
+        # Per-sample action loss weighted by Gaussian bell at t_action (FastWAM-style).
+        action_loss_per_dim = (action_pred - action_target).pow(2)  # [B, T, D]
+        action_loss_mask = action_input_valid
+        action_loss_mask_f = action_loss_mask.to(dtype=action_loss_per_dim.dtype)
+        valid_sum = action_loss_mask_f.sum(dim=[1, 2]).clamp(min=1.0)
+        if action_loss_mask.any():
+            action_loss_per_sample = (action_loss_per_dim * action_loss_mask_f).sum(dim=[1, 2]) / valid_sum
+        else:
+            action_loss_per_sample = action_loss_per_dim.mean(dim=[1, 2]) * 0.0
+        action_weight = self._training_weight(t_action)  # [B]
+        action_loss = (action_loss_per_sample * action_weight).mean()
+
+        dense_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        dense_reg_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        dense_spatial_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        if self.enable_future_dense and future_preds["dense"] is not None and dense_flow_target is not None:
+            dense_loss_per_token = (future_preds["dense"] - dense_flow_target).pow(2).mean(dim=-1)  # [B,T,N_dense]
+
+            dense_valid = self._dense_loss_token_mask(
+                batch_size=batch_size,
+                future_steps=future_steps,
+                device=device,
+            )
+            if teacher_valid is not None:
+                dense_valid = dense_valid & teacher_valid.unsqueeze(-1)
+
+            # Per-sample dense loss weighted by Gaussian bell at t_semantic.
+            semantic_weight = self._training_weight(t_semantic)  # [B]
+            dense_valid_f = dense_valid.to(dtype=dense_loss_per_token.dtype)
+            dense_valid_sum = dense_valid_f.sum(dim=[1, 2]).clamp(min=1.0)
+            if dense_valid.any():
+                dense_loss_per_sample = (dense_loss_per_token * dense_valid_f).sum(dim=[1, 2]) / dense_valid_sum
+            else:
+                dense_loss_per_sample = dense_loss_per_token.mean(dim=[1, 2]) * 0.0
+            dense_loss = (dense_loss_per_sample * semantic_weight).mean()
+
+            # Optional diagnostics: separate register/spatial losses when register tokens are present.
+            if self.keep_registers and self.num_register_tokens > 0:
+                reg_mask = self._dense_loss_token_mask(batch_size, future_steps, device)
+                spatial_mask = torch.zeros_like(reg_mask, dtype=torch.bool)
+                reg_only_mask = torch.zeros_like(reg_mask, dtype=torch.bool)
+
+                per_view_totals = tuple(
+                    self.num_register_tokens + int(spatial_tokens)
+                    for spatial_tokens in self.per_view_spatial_tokens
+                )
+                base = 0
+                for view_idx in range(self.num_views):
+                    per_view_total = per_view_totals[view_idx]
+                    reg_only_mask[:, :, base : base + self.num_register_tokens] = True
+                    spatial_mask[:, :, base + self.num_register_tokens : base + per_view_total] = True
+                    base += per_view_total
+
+                if teacher_valid is not None:
+                    time_mask = teacher_valid.unsqueeze(-1)
+                    reg_only_mask = reg_only_mask & time_mask
+                    spatial_mask = spatial_mask & time_mask
+
+                dense_reg_loss = (
+                    dense_loss_per_token[reg_only_mask].mean()
+                    if reg_only_mask.any()
+                    else dense_loss_per_token.mean() * 0.0
+                )
+                dense_spatial_loss = (
+                    dense_loss_per_token[spatial_mask].mean()
+                    if spatial_mask.any()
+                    else dense_loss_per_token.mean() * 0.0
+                )
+            else:
+                dense_spatial_loss = dense_loss
+
+        cls_loss = torch.zeros((), device=device, dtype=flow_dtype)
+        if self.enable_future_cls and future_preds["cls"] is not None and cls_flow_target is not None:
+            # [B, T, num_cls, D] → [B, T] after mean over cls tokens and feature dim
+            cls_loss_tok = (future_preds["cls"] - cls_flow_target).pow(2).mean(dim=-1).mean(dim=-1)
+            # Per-sample cls loss weighted by Gaussian bell at t_semantic.
+            if teacher_valid is not None and teacher_valid.any():
+                valid_f = teacher_valid.to(dtype=cls_loss_tok.dtype)
+                cls_loss_per_sample = (cls_loss_tok * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+            else:
+                cls_loss_per_sample = cls_loss_tok.mean(dim=1)
+            cls_loss = (cls_loss_per_sample * self._training_weight(t_semantic)).mean()
+
+        total_loss = self.config.lambda_action * action_loss
+        if self.enable_future_dense:
+            total_loss = total_loss + self.config.lambda_dense * dense_loss
+        if self.enable_future_cls:
+            total_loss = total_loss + self.config.lambda_cls * cls_loss
+
+        action_loss_log = action_loss.detach()
+        dense_loss_log = dense_loss.detach()
+        cls_loss_log = cls_loss.detach()
+        dense_reg_loss_log = dense_reg_loss.detach()
+        dense_spatial_loss_log = dense_spatial_loss.detach()
+
+        return {
+            "loss": total_loss,
+            "action_loss": action_loss_log,
+            "dense_loss": dense_loss_log,
+            "cls_loss": cls_loss_log,
+            "dense_reg_loss": dense_reg_loss_log,
+            "dense_spatial_loss": dense_spatial_loss_log,
+        }
+    def forward(self, *args, **kwargs):
+        return self.training_loss(*args, **kwargs)
 
     def _action_denoise_step(
         self,
@@ -1639,17 +1921,6 @@ class SemanticFastWAM(nn.Module):
         if tensor is not None and tensor.is_inference():
             return tensor.detach().clone()
         return tensor
-
-    def _normal_video_cache_for_cuda_graph(self, video_cache):
-        return [
-            {
-                key: self._normal_tensor_for_cuda_graph(value)
-                if torch.is_tensor(value)
-                else value
-                for key, value in layer_cache.items()
-            }
-            for layer_cache in video_cache
-        ]
 
     def _normal_flat_video_cache_for_cuda_graph(self, video_cache):
         """Normalize the fixed (K-cache, V-cache) pytree at graph boundary."""

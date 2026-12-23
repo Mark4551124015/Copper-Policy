@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import faulthandler
 import importlib
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -14,7 +16,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import yaml
 
 
@@ -40,7 +41,7 @@ def parse_override_pairs(pairs: list[str] | None) -> dict[str, Any]:
         key = pairs[i].lstrip("--")
         value = pairs[i + 1]
         try:
-            value = eval(value)
+            value = ast.literal_eval(value)
         except Exception:
             pass
         override_dict[key] = value
@@ -119,6 +120,10 @@ def _parse_bool_flag(value: Any, *, default: bool) -> bool:
     return default
 
 
+def expert_check_enabled(usr_args: dict[str, Any]) -> bool:
+    return not _parse_bool_flag(usr_args.get("skip_expert_check"), default=False)
+
+
 def _task_instruction_fallback(robotwin_root: Path, task_name: str) -> str:
     instruction_path = robotwin_root / "description" / "task_instruction" / f"{task_name}.json"
     try:
@@ -148,28 +153,27 @@ def _resolve_episode_instruction(
     instruction_type: str,
     episode_info: dict[str, Any] | None,
     scene_seed: int,
+    expert_check: bool,
 ) -> str:
     if episode_info is not None:
+        from description.utils.generate_episode_instructions import generate_episode_descriptions
+
+        # Keep instruction sampling deterministic across worker restarts.
+        rng = random.Random(f"{task_name}:{scene_seed}:{instruction_type}")
+        previous_state = random.getstate()
         try:
-            from description.utils.generate_episode_instructions import generate_episode_descriptions
+            random.setstate(rng.getstate())
+            results = generate_episode_descriptions(task_name, [episode_info], 1)
+        finally:
+            random.setstate(previous_state)
+        candidates = results[0].get(instruction_type) if results else None
+        if candidates:
+            instruction = str(rng.choice(candidates))
+            if instruction.strip() and "{" not in instruction and "}" not in instruction:
+                return instruction
 
-            # The pinned upstream generator uses the global Python RNG.
-            # Isolate its state so instructions depend on this scene, including
-            # when resuming or assigning tasks to different workers.
-            instruction_rng = random.Random(f"{task_name}:{scene_seed}:{instruction_type}")
-            previous_random_state = random.getstate()
-            try:
-                random.setstate(instruction_rng.getstate())
-                results = generate_episode_descriptions(task_name, [episode_info], 1)
-            finally:
-                random.setstate(previous_random_state)
-            if results:
-                candidates = results[0].get(instruction_type) or results[0].get("seen") or results[0].get("unseen") or []
-                if candidates:
-                    return str(instruction_rng.choice(candidates))
-        except Exception:
-            pass
-
+    if expert_check:
+        raise ValueError(f"No valid {instruction_type} instruction for {task_name}, seed {scene_seed}")
     return _task_instruction_fallback(robotwin_root, task_name)
 
 
@@ -214,7 +218,7 @@ def _episode_log_dir(save_dir: Path) -> Path:
     return save_dir / "episodes"
 
 
-def _load_existing_episode_records(save_dir: Path) -> list[dict[str, Any]]:
+def _load_existing_episode_records(save_dir: Path, *, expert_check: bool) -> list[dict[str, Any]]:
     episode_dir = _episode_log_dir(save_dir)
     if not episode_dir.is_dir():
         return []
@@ -229,6 +233,10 @@ def _load_existing_episode_records(save_dir: Path) -> list[dict[str, Any]]:
             episode_index = int(payload.get("episode_index"))
         except Exception:
             continue
+        # Older records include the expert timing only when the expert ran.
+        checked = payload.get("expert_check", "expert_setup_s" in payload.get("timing", {}))
+        if checked != expert_check:
+            raise ValueError(f"Expert check setting differs in {path}. Use a fresh output directory.")
         records_by_index[episode_index] = payload
 
     records: list[dict[str, Any]] = []
@@ -267,13 +275,10 @@ def run_local_eval_policy(
     instruction_type: str,
     save_dir: Path,
 ) -> tuple[int, int]:
-    # Upstream play_once initializes success-check fields and instruction
-    # placeholders as well as filtering seeds. Reuse the same task instance
-    # and rebuild the scene with the same seed for the policy rollout.
-    expert_check = not _parse_bool_flag(usr_args.get("skip_expert_check"), default=False)
+    expert_check = expert_check_enabled(usr_args)
     skip_get_obs_within_replan = _parse_bool_flag(usr_args.get("skip_get_obs_within_replan"), default=True)
 
-    existing_records = _load_existing_episode_records(save_dir)
+    existing_records = _load_existing_episode_records(save_dir, expert_check=expert_check)
     resumed_episode_count = len(existing_records)
     resumed_success_count = sum(1 for item in existing_records if bool(item.get("success", False)))
 
@@ -351,7 +356,6 @@ def run_local_eval_policy(
             continue
         episode_info_payload = None
         if isinstance(episode_info, dict):
-            # Empty metadata is valid for tasks without placeholders.
             episode_info_payload = episode_info.get("info", {})
         if episode_info_payload is None:
             fallback_info = getattr(task_env, "info", None)
@@ -364,21 +368,18 @@ def run_local_eval_policy(
             instruction_type=instruction_type,
             episode_info=episode_info_payload,
             scene_seed=now_seed,
+            expert_check=expert_check,
         )
-        if "{" in instruction or "}" in instruction:
-            raise ValueError(
-                f"Unresolved instruction placeholders for {task_name}, seed {now_seed}: {instruction!r}. "
-                "Keep skip_expert_check=false to obtain episode-specific instruction metadata."
-            )
         instruction_s = time.perf_counter() - instruction_t0
         task_env.set_instruction(instruction=instruction)
 
-        episode_video_path = None
         if task_env.eval_video_path is not None:
-            episode_video_path = Path(task_env.eval_video_path) / f"episode{task_env.test_num}.mp4"
+            executable = shutil.which("ffmpeg")
+            if not executable:
+                raise RuntimeError("RoboTwin video recording requires ffmpeg on PATH")
             ffmpeg = subprocess.Popen(
                 [
-                    "ffmpeg",
+                    executable,
                     "-y",
                     "-loglevel",
                     "error",
@@ -398,7 +399,7 @@ def run_local_eval_policy(
                     "libx264",
                     "-crf",
                     "23",
-                    str(episode_video_path),
+                    f"{task_env.eval_video_path}/episode{task_env.test_num}.mp4",
                 ],
                 stdin=subprocess.PIPE,
             )
@@ -421,13 +422,6 @@ def run_local_eval_policy(
 
         if task_env.eval_video_path is not None:
             task_env._del_eval_video_ffmpeg()
-            if ffmpeg.returncode != 0:
-                raise RuntimeError(f"Video encoding failed: {episode_video_path}")
-            episode_video_path = episode_video_path.rename(
-                episode_video_path.with_name(
-                    f"{episode_video_path.stem}-{'succ' if succ else 'fail'}.mp4"
-                )
-            )
 
         if succ:
             task_env.suc += 1
@@ -454,12 +448,12 @@ def run_local_eval_policy(
             "episode_index": int(task_env.test_num),
             "seed": int(now_seed),
             "instruction_seed": f"{task_name}:{now_seed}:{instruction_type}",
+            "expert_check": expert_check,
             "success": bool(succ),
             "instruction": str(instruction),
             "task_name": str(task_name),
             "instruction_type": str(instruction_type),
             "step_count": int(getattr(task_env, "take_action_cnt", 0)),
-            "video_path": str(episode_video_path) if episode_video_path is not None else None,
             "timing": timing_payload,
         }
         if hasattr(model, "get_timing_rollout"):
@@ -497,8 +491,7 @@ def run_local_eval_policy(
     return now_seed, task_env.suc
 
 
-def run_eval(usr_args: dict[str, Any], robotwin_eval, render_checker, *, robotwin_root: Path,
-             resident_model: list | None = None) -> int:
+def run_eval(usr_args: dict[str, Any], robotwin_eval, render_checker, *, robotwin_root: Path) -> int:
     current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     task_name = usr_args["task_name"]
     task_config = usr_args["task_config"]
@@ -606,47 +599,7 @@ def run_eval(usr_args: dict[str, Any], robotwin_eval, render_checker, *, robotwi
     st_seed = 100000 * (1 + seed)
     test_num = int(usr_args.get("eval_num_episodes", 100))
 
-    if resident_model is None:
-        model = get_model(usr_args)
-    else:
-        if not resident_model:
-            resident_model.append(get_model(usr_args))
-        model = resident_model[0]
-    # Record effective settings rather than only launcher defaults.
-    settings = {
-        "task_name": task_name,
-        "checkpoint": str(ckpt_setting),
-        "instruction_type": instruction_type,
-        "instruction_seed_scheme": "task_name:scene_seed:instruction_type",
-        "expert_check": not _parse_bool_flag(usr_args.get("skip_expert_check"), default=False),
-        "video": bool(args["eval_video_log"]),
-    }
-    for key in (
-        "current_view_resize_mode", "per_view_sizes", "action_horizon",
-        "replan_steps", "num_inference_steps", "seed", "teacher_type",
-        "robotwin_action_space", "robotwin_qpos_action_mode", "text_max_length",
-        "joint_future_denoising", "future_semantic_steps", "compile_infer_action",
-        "compile_vjepa", "compile_mode", "dtype",
-    ):
-        value = getattr(model, key, None)
-        settings[key] = str(value) if key == "dtype" else value
-    from importlib.metadata import PackageNotFoundError, version
-    settings["packages"] = {}
-    for package in ("torch", "sapien", "mplib", "toppra", "warp-lang", "numpy", "scipy", "transformers"):
-        try:
-            settings["packages"][package] = version(package)
-        except PackageNotFoundError:
-            settings["packages"][package] = None
-    settings["resolved_config"] = {
-        key: getattr(getattr(model, "cfg", None), key, None)
-        for key in (
-            "instruction_template", "text_emb_use_padding_mask", "default_joint_future_denoising",
-            "action_attends_future_video", "action_frame_ratio", "robotwin_current_view_resize_mode",
-        )
-    }
-    (save_dir / "evaluation_settings.json").write_text(
-        json.dumps(settings, indent=2), encoding="utf-8"
-    )
+    model = get_model(usr_args)
     st_seed, suc_num = run_local_eval_policy(
         robotwin_root=robotwin_root,
         usr_args=usr_args,
@@ -667,6 +620,7 @@ def run_eval(usr_args: dict[str, Any], robotwin_eval, render_checker, *, robotwi
         "task_name": task_name,
         "task_config": task_config,
         "instruction_type": instruction_type,
+        "expert_check": expert_check_enabled(usr_args),
         "ckpt_setting": ckpt_setting,
         "eval_num_episodes": test_num,
         "successes": int(suc_num),
@@ -698,9 +652,6 @@ def main() -> int:
         raise FileNotFoundError(f"Config file not found: {config_path}")
 
     prepare_robotwin_imports(robotwin_root)
-    # Resolve Copper's adapter locally, even if an existing upstream checkout
-    # has a different mot_policy installed under its policy/ directory.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     validate_robotwin_imports()
     robotwin_eval = importlib.import_module("script.eval_policy")
     render_mod = importlib.import_module("test_render")
@@ -710,20 +661,7 @@ def main() -> int:
     config.update(parse_override_pairs(args.overrides))
 
     maybe_run_render_self_test(render_mod.Sapien_TEST, default_skip=False)
-    tasks = config.pop("eval_tasks", None)
-    if tasks is None:
-        return run_eval(config, robotwin_eval, lambda: None, robotwin_root=robotwin_root)
-    output_root = Path(config["eval_output_dir"])
-    # Match the original batch evaluator: construct the policy before creating
-    # the first task environment and keep it resident for the full task shard.
-    get_model = robotwin_eval.eval_function_decorator(config["policy_name"], "get_model")
-    resident_model = [get_model(config)]
-    for task in tasks:
-        task_config = dict(config, task_name=task, eval_output_dir=str(output_root / task))
-        print(f"=== Resident worker: {task} ===", flush=True)
-        run_eval(task_config, robotwin_eval, lambda: None, robotwin_root=robotwin_root,
-                 resident_model=resident_model)
-    return 0
+    return run_eval(config, robotwin_eval, lambda: None, robotwin_root=robotwin_root)
 
 
 if __name__ == "__main__":

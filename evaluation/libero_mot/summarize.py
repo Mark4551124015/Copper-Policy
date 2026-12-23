@@ -2,11 +2,12 @@
 """Summarize LIBERO evaluation results produced by eval_libero.py.
 
 Usage:
-    python evaluation/libero_mot/summarize.py --out-dir outputs/eval/step16000
-    python evaluation/libero_mot/summarize.py --out-dir outputs/eval/step16000 --suite libero_spatial
+    python evaluation/libero_mot/summarize.py --out-dir outputs/libero/my_run
+    python evaluation/libero_mot/summarize.py --out-dir outputs/libero/my_run --suite libero_spatial
 """
 
 import argparse
+import csv
 import json
 from collections import defaultdict
 from datetime import datetime
@@ -14,17 +15,6 @@ from pathlib import Path
 
 
 SUITE_NAMES = ["libero_spatial", "libero_object", "libero_goal", "libero_10", "libero_90"]
-
-
-def format_time(seconds: float) -> str:
-    s = round(seconds)
-    if s < 60:
-        return f"{s:02d}s"
-    if s < 3600:
-        return f"{s // 60:02d}m{s % 60:02d}s"
-    h = s // 3600
-    m = (s % 3600) // 60
-    return f"{h:02d}h{m:02d}m{s % 60:02d}s"
 
 
 def _suite_result_files(suite_dir: Path) -> list[Path]:
@@ -46,12 +36,10 @@ def _write_task_aggregates(out_dir: Path, task_results: dict) -> list[Path]:
     return written_paths
 
 
-def collect_results(out_dir: Path, suites: list, task_filter: dict[str, set[int]] | None = None) -> dict:
+def collect_results(out_dir: Path, suites: list, task_filter: dict[str, set[int]] | None = None):
     """Scan output directory and return per-task results."""
     task_results = {}
-    suite_stats = defaultdict(lambda: {
-        "tasks": 0, "trials": 0, "successes": 0, "time": 0.0, "max_time": 0.0, "_task_ids": set()
-    })
+    seen = set()
     global_start = None
     global_end = None
 
@@ -68,6 +56,14 @@ def collect_results(out_dir: Path, suites: list, task_filter: dict[str, set[int]
                 task_id = int(fname.stem.rsplit("_task", 1)[1].split("_", 1)[0])
             if task_filter is not None and task_id not in task_filter.get(suite, set()):
                 continue
+            indices = r.get("episode_indices", r.get("success_episodes", []) + r.get("failure_episodes", []))
+            if indices and (len(indices) != r["total_episodes"] or len(set(indices)) != len(indices)):
+                raise ValueError(f"Invalid episode indices in {fname}")
+            for index in indices:
+                identity = (suite, task_id, index)
+                if identity in seen:
+                    raise ValueError(f"Duplicate episode {identity} in {fname}")
+                seen.add(identity)
             key = f"{suite}_{task_id}"
             if key not in task_results:
                 task_results[key] = {
@@ -89,11 +85,6 @@ def collect_results(out_dir: Path, suites: list, task_filter: dict[str, set[int]
             task_results[key]["success_rate"] = (
                 task_results[key]["successes"] / max(task_results[key]["total_episodes"], 1) * 100
             )
-            st = suite_stats[suite]
-            st["_task_ids"].add(task_id)
-            st["trials"] += r["total_episodes"]
-            st["successes"] += r["successes"]
-            st["time"] += r.get("duration", 0.0)
             start_time = r.get("start_time")
             end_time = r.get("end_time")
             if start_time:
@@ -106,116 +97,99 @@ def collect_results(out_dir: Path, suites: list, task_filter: dict[str, set[int]
     for r in task_results.values():
         r["success_episodes"] = sorted(set(r["success_episodes"]))
         r["failure_episodes"] = sorted(set(r["failure_episodes"]))
-        suite_stats[r["suite"]]["max_time"] = max(suite_stats[r["suite"]]["max_time"], r["duration"])
-
-    for st in suite_stats.values():
-        st["tasks"] = len(st.pop("_task_ids"))
-
-    return task_results, suite_stats, global_start, global_end
+    return task_results, global_start, global_end
 
 
 def aggregate_single_task(out_dir: Path, suite: str, task_id: int) -> Path | None:
-    task_results, _, _, _ = collect_results(out_dir, [suite], task_filter={suite: {task_id}})
+    task_results, _, _ = collect_results(out_dir, [suite], task_filter={suite: {task_id}})
     if not task_results:
         return None
     written = _write_task_aggregates(out_dir, task_results)
     return written[0] if written else None
 
 
-def print_summary(out_dir: Path, suites: list):
-    task_results, suite_stats, global_start, global_end = collect_results(out_dir, suites)
+def read_classification(path: Path):
+    """LIBERO-Plus uses one-based IDs in the official classification file."""
+    groups = {}
+    for suite, entries in json.loads(path.read_text()).items():
+        indexed = {int(e["id"]) - 1: e for e in entries}
+        if len(indexed) != len(entries) or set(indexed) != set(range(len(entries))):
+            raise ValueError(f"Invalid task IDs for {suite} in {path}")
+        groups[suite] = [indexed[i] for i in range(len(entries))]
+    return groups
 
-    if not suite_stats:
+
+def _categories(out_dir, suites, classification):
+    if classification:
+        return {name: [item["category"] for item in rows]
+                for name, rows in read_classification(classification).items()}
+    snapshot = out_dir / "plus_categories.json"
+    if snapshot.is_file():
+        return json.loads(snapshot.read_text())
+    for suite in suites:
+        settings = out_dir / suite / "evaluation_settings.json"
+        if settings.exists() and json.loads(settings.read_text()).get("backend") == "libero-plus":
+            raise ValueError("Missing Plus categories. Pass --classification PATH/to/task_classification.json")
+    return None
+
+
+def _score(rows):
+    wins = sum(r["successes"] for r in rows)
+    trials = sum(r["total_episodes"] for r in rows)
+    return dict(tasks=len(rows), successes=wins, trials=trials,
+                success_rate=100 * wins / max(trials, 1),
+                total_time=sum(r["duration"] for r in rows), max_time=max(r["duration"] for r in rows))
+
+
+def print_summary(out_dir: Path, suites: list, classification=None):
+    tasks, start, end = collect_results(out_dir, suites)
+    if not tasks:
         print(f"No results found in {out_dir}")
         return
+    categories = _categories(out_dir, suites, classification)
+    groups = defaultdict(list)
+    by_suite = defaultdict(list)
+    for result in tasks.values():
+        suite, task_id = result["suite"], result["task_id"]
+        by_suite[suite].append(result)
+        if categories is not None:
+            if not 0 <= task_id < len(categories.get(suite, ())):
+                raise ValueError(f"Unclassified Plus task {suite}:{task_id}")
+            result["perturbation"] = categories[suite][task_id]
+            groups[result["perturbation"]].append(result)
 
+    # Suite counts remain available for coverage checks. Plus scores span all source suites.
+    stats = {k: _score(v) for k, v in by_suite.items()}
+    scores = {name: _score(group) for name, group in sorted(groups.items())} if groups else stats
+    overall = _score(tasks.values())
+    overall.update(
+        avg_success_rate=overall["success_rate"],  # compatibility field, episode-weighted
+        num_suites=len(stats),
+        start_time=str(start) if start else None,
+        end_time=str(end) if end else None,
+        wall_time_seconds=max((end - start).total_seconds(), 0) if start and end else None,
+    )
+    summary = dict(suite_stats=stats, overall=overall, task_results=tasks,
+                   rate_units="percent", aggregation="total_successes / total_trials")
+    if groups:
+        summary["perturbation_stats"] = scores
+    _write_task_aggregates(out_dir, tasks)
+    path = out_dir / "summary.json"
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(summary, indent=2) + "\n")
+    temp.replace(path)
     print("\n=== Evaluation Summary ===")
-    total_sr_sum, total_suites = 0.0, 0
-    wall_time_seconds = None
-    if global_start is not None and global_end is not None:
-        wall_time_seconds = max((global_end - global_start).total_seconds(), 0.0)
-        print(f"start time          : {global_start.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"end time            : {global_end.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"wall time           : {format_time(wall_time_seconds)}")
-
-    rows = []
-    for suite in suites:
-        if suite not in suite_stats:
-            continue
-        st = suite_stats[suite]
-        sr = st["successes"] / max(st["trials"], 1) * 100
-        avg_t = st["time"] / max(st["tasks"], 1)
-        print(f"\n{suite}:")
-        print(f"  tasks completed : {st['tasks']}")
-        print(f"  total trials    : {st['trials']}")
-        print(f"  successes       : {st['successes']}")
-        print(f"  success rate    : {sr:.2f}%")
-        print(f"  total time      : {format_time(st['time'])}")
-        print(f"  avg time/task   : {format_time(avg_t)}")
-        print(f"  longest task    : {format_time(st['max_time'])}")
-        rows.append((suite, sr, avg_t, st["max_time"]))
-        total_sr_sum += sr
-        total_suites += 1
-
-    if total_suites > 1:
-        all_tasks = sum(s["tasks"] for s in suite_stats.values())
-        all_time = sum(s["time"] for s in suite_stats.values())
-        max_t = max(s["max_time"] for s in suite_stats.values())
-        print(f"\nOverall ({total_suites} suites):")
-        print(f"  avg success rate : {total_sr_sum / total_suites:.2f}%")
-        print(f"  total time       : {format_time(all_time)}")
-        print(f"  avg time/task    : {format_time(all_time / max(all_tasks, 1))}")
-        print(f"  longest task     : {format_time(max_t)}")
-
-    # Per-task table
-    print("\n=== Per-Task Success Rates ===")
-    print(f"{'Task':<30} {'Desc':<50} {'Rate':>8} {'Trials':>8}")
-    print("-" * 100)
-    for key in sorted(task_results):
-        r = task_results[key]
-        desc = r["task_description"][:48]
-        print(f"{key:<30} {desc:<50} {r['success_rate']:>7.1f}% {r['total_episodes']:>8}")
-
-    _write_task_aggregates(out_dir, task_results)
-
-    # Save summary JSON
-    summary = {
-        "suite_stats": {
-            k: {
-                "tasks": v["tasks"],
-                "trials": v["trials"],
-                "successes": v["successes"],
-                "success_rate": v["successes"] / max(v["trials"], 1) * 100,
-                "total_time": v["time"],
-                "max_time": v["max_time"],
-            }
-            for k, v in suite_stats.items()
-        },
-        "overall": {
-            "avg_success_rate": total_sr_sum / max(total_suites, 1),
-            "num_suites": total_suites,
-            "start_time": global_start.strftime("%Y-%m-%d %H:%M:%S") if global_start else None,
-            "end_time": global_end.strftime("%Y-%m-%d %H:%M:%S") if global_end else None,
-            "wall_time_seconds": wall_time_seconds,
-        },
-        "task_results": task_results,
-    }
-    summary_path = out_dir / "summary.json"
-    with open(summary_path, "w") as f:
-        json.dump(summary, f, indent=2)
-    print(f"\nSummary written to {summary_path}")
-
-    # Save CSV
-    csv_path = out_dir / "summary.csv"
-    with open(csv_path, "w") as f:
-        f.write("suite,success_rate,avg_time_s,max_time_s\n")
-        for suite, sr, avg_t, max_t in rows:
-            f.write(f"{suite},{sr:.2f},{avg_t:.1f},{max_t:.1f}\n")
-        if total_suites > 1:
-            all_time = sum(s["time"] for s in suite_stats.values())
-            all_tasks = sum(s["tasks"] for s in suite_stats.values())
-            f.write(f"overall,{total_sr_sum / total_suites:.2f},{all_time / max(all_tasks, 1):.1f},{max_t:.1f}\n")
-    print(f"CSV written to {csv_path}")
+    with (out_dir / "summary.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["perturbation" if groups else "suite", "successes", "trials",
+                         "success_rate", "avg_time_s", "max_time_s"])
+        for name, score in [*scores.items(), ("overall", overall)]:
+            wins, trials = score["successes"], score["trials"]
+            rate = f"{score['success_rate']:.2f}"
+            print(f"{name:<24} {wins:>6}/{trials:<6} {rate}%")
+            writer.writerow([name, wins, trials, rate, round(score["total_time"] / score["tasks"], 1),
+                             round(score["max_time"], 1)])
+    print(f"Summary written to {path}")
 
 
 def main():
@@ -225,6 +199,7 @@ def main():
         "--suite", nargs="+", default=SUITE_NAMES,
         choices=SUITE_NAMES, help="Which suites to summarize (default: all)"
     )
+    parser.add_argument("--classification", type=Path, help="Official task_classification.json for existing Plus runs")
     parser.add_argument("--task-id", type=int, default=None, help="Aggregate only one task id")
     args = parser.parse_args()
     out_dir = Path(args.out_dir)
@@ -238,7 +213,7 @@ def main():
             )
         print(f"Task aggregate written to {aggregate_path}")
         return
-    print_summary(out_dir, args.suite)
+    print_summary(out_dir, args.suite, args.classification)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,12 @@
 
 import argparse
 import contextlib
+import json
 import multiprocessing as mp
 import os
 import queue
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -37,8 +39,20 @@ class _ActionClient:
         self.retry_interval_s = retry_interval_s
         self.next_request_id = 0
         self.pending_responses = {}
+        self.reset_metrics()
+
+    def reset_metrics(self):
+        self.metrics = {"policy_rpc_s": 0.0, "policy_rpc_calls": 0}
 
     def predict(self, **request):
+        started = time.perf_counter()
+        try:
+            return self._predict(**request)
+        finally:
+            self.metrics["policy_rpc_s"] += time.perf_counter() - started
+            self.metrics["policy_rpc_calls"] += 1
+
+    def _predict(self, **request):
         request_id = self.next_request_id
         self.next_request_id += 1
         message = ("request", self.client_id, request_id, request)
@@ -74,18 +88,30 @@ class _ActionClient:
 
 def _env_client(gpu, worker_id, client_id, first_task, task_queue, request_queue, connection,
                 status_queue, eval_args, cfg, rpc_retry_interval):
-    log_path = Path(eval_args.out_dir) / "logs" / f"persistent_gpu{gpu}_client{client_id}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", buffering=1) as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-        _run_env_client(gpu, worker_id, client_id, first_task, task_queue, request_queue,
-                        connection, status_queue, eval_args, cfg, rpc_retry_interval)
-
-
-def _run_env_client(gpu, worker_id, client_id, first_task, task_queue, request_queue, connection,
-                    status_queue, eval_args, cfg, rpc_retry_interval):
     # Each client owns its MuJoCo/OpenGL context. It never initializes a model.
+    # Spawned clients write through the launcher pipe, not the policy log redirect.
+    # Flush complete lines so episode progress remains visible under tee/tmux.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    # Environment clients do not run the policy. Bound native CPU pools so
+    # concurrent image perturbations do not multiply BLAS/OpenCV threads.
+    threads = int(eval_args.env_cpu_threads)
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        if threads > 0:
+            os.environ[key] = str(threads)
+    import cv2
+    import torch
+    from threadpoolctl import threadpool_limits
+    if threads > 0:
+        cv2.setNumThreads(threads)
+        torch.set_num_threads(threads)
+        native_limits = threadpool_limits(limits=threads)
     from evaluation.libero_mot import eval_libero
+    if eval_args.fast_libero_plus_noise:
+        from evaluation.libero_mot.fast_corruptions import install_exact_glass_blur
+        install_exact_glass_blur()
     runtime = {
         "cfg": cfg, "suite_cache": {}, "device": "cpu",
         "replan_steps": eval_args.replan_steps if eval_args.replan_steps > 0 else int(cfg.action_per_frame),
@@ -116,11 +142,7 @@ def _run_env_client(gpu, worker_id, client_id, first_task, task_queue, request_q
                 f"worker{worker_id}_client{client_id}_task{task_id}",
                 action_client=action_client,
             )
-            status_queue.put(("done", worker_id, suite, task_id, {
-                "skipped": bool(result.get("skipped")),
-                "successes": int(result.get("successes", 0)),
-                "total_episodes": int(result.get("total_episodes", 0)),
-            }))
+            status_queue.put(("done", worker_id, suite, task_id, bool(result.get("skipped"))))
         except Exception:
             status_queue.put(("error", worker_id, suite, task_id, traceback.format_exc()))
             return
@@ -131,11 +153,11 @@ def _worker(gpu, worker_id, task_queue, status_queue, eval_args, log_path, max_c
     # Must happen before the first CUDA allocation in the child process.
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    from evaluation.libero_mot import eval_libero
+
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", buffering=1) as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-        clients = []
         try:
-            from evaluation.libero_mot import eval_libero
             runtime = eval_libero.create_persistent_runtime(eval_args)
             print(f"persistent worker={worker_id} physical_gpu={gpu} model loaded; env_clients={max_clients}")
             status_queue.put(("ready", worker_id, "", -1, False))
@@ -196,12 +218,6 @@ def _worker(gpu, worker_id, task_queue, status_queue, eval_args, log_path, max_c
         except Exception:
             traceback.print_exc()
             status_queue.put(("startup_error", worker_id, "", -1, traceback.format_exc()))
-        finally:
-            for client in clients:
-                if client.is_alive():
-                    client.terminate()
-            for client in clients:
-                client.join()
 
 
 def main():
@@ -213,9 +229,13 @@ def main():
                         help="Maximum concurrent env clients per GPU; policy inference remains batch size 1.")
     parser.add_argument("--rpc-retry-interval", type=float, default=20.0,
                         help="Seconds before retrying an unacknowledged batch-1 policy request.")
-    parser.add_argument("--per-task-output", action="store_true",
-                        help="Keep the release's suite_taskN output directories.")
+    parser.add_argument("--env-cpu-threads", type=int, default=1,
+                        help="Native CPU threads per simulation client; 0 inherits existing pools.")
+    parser.add_argument("--fast-libero-plus-noise", action="store_true",
+                        help="Use pixel/RNG-equivalent native glass-blur loop for LIBERO+.")
     master_args, eval_argv = parser.parse_known_args()
+    if master_args.env_cpu_threads < 0:
+        parser.error("--env-cpu-threads cannot be negative")
     if master_args.max_tasks_per_gpu <= 0:
         raise SystemExit("--max-tasks-per-gpu must be positive")
     if master_args.rpc_retry_interval <= 0:
@@ -228,13 +248,19 @@ def main():
         print("No pending tasks.")
         return
 
-    master_args.log_dir.mkdir(parents=True, exist_ok=True)
-    with (master_args.log_dir / "dispatcher.log").open("a", buffering=1) as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-        from evaluation.libero_mot import eval_libero
+    from evaluation.libero_mot import eval_libero
     eval_args = eval_libero.build_arg_parser().parse_args(eval_argv)
     eval_args.rpc_retry_interval = master_args.rpc_retry_interval
-    if master_args.per_task_output:
-        eval_args.task_output_root = eval_args.out_dir
+    eval_args.env_cpu_threads = master_args.env_cpu_threads
+    eval_args.fast_libero_plus_noise = master_args.fast_libero_plus_noise
+    master_args.log_dir.mkdir(parents=True, exist_ok=True)
+    (master_args.log_dir / "dispatch_settings.json").write_text(json.dumps({
+        "gpu_ids": gpu_ids, "env_clients_per_gpu": master_args.max_tasks_per_gpu,
+        "env_cpu_threads": master_args.env_cpu_threads,
+        "fast_libero_plus_noise": master_args.fast_libero_plus_noise,
+        "policy_batch_size": 1, "pending_tasks": len(tasks),
+        "compile_inference": eval_args.compile_inference,
+    }, indent=2))
     ctx = mp.get_context("spawn")
     task_queue = ctx.Queue()
     status_queue = ctx.Queue()
@@ -255,23 +281,18 @@ def main():
     for process in workers:
         process.start()
 
+    ready_workers = 0
+    while ready_workers < len(workers):
+        kind, worker_id, suite, task_id, detail = status_queue.get()
+        if kind in {"error", "startup_error"}:
+            raise RuntimeError(f"worker {worker_id} failed on {suite}:{task_id}\n{detail}")
+        if kind == "ready":
+            ready_workers += 1
+    start_event.set()
+
     completed = 0
     progress = tqdm(total=len(tasks), desc="LIBERO tasks", unit="task", dynamic_ncols=True)
     try:
-        ready_workers = 0
-        while ready_workers < len(workers):
-            try:
-                kind, worker_id, suite, task_id, detail = status_queue.get(timeout=10)
-            except queue.Empty:
-                failed = [p for p in workers if not p.is_alive()]
-                if failed:
-                    raise RuntimeError(f"persistent worker exited during startup: {[p.pid for p in failed]}")
-                continue
-            if kind in {"error", "startup_error"}:
-                raise RuntimeError(f"worker {worker_id} failed on {suite}:{task_id}\n{detail}")
-            if kind == "ready":
-                ready_workers += 1
-        start_event.set()
         while completed < len(tasks):
             try:
                 status = status_queue.get(timeout=10)
@@ -286,21 +307,13 @@ def main():
             if kind == "ready":
                 continue
             completed += 1
-            successes = detail["successes"]
-            failures = detail["total_episodes"] - successes
-            outcome = "skip" if detail["skipped"] else f"succ={successes} fail={failures}"
-            progress.set_postfix_str(
-                f"gpu={gpu_ids[worker_id]} {suite}:task{task_id} {outcome}", refresh=False
-            )
             progress.update(1)
+            progress.set_postfix_str(f"gpu={worker_id} {suite}:{task_id}" + (" skip" if detail else ""))
     except KeyboardInterrupt:
         print("Interrupted; stopping persistent workers.", file=sys.stderr)
         raise
     finally:
         progress.close()
-        if completed == len(tasks):
-            for process in workers:
-                process.join(timeout=10)
         for process in workers:
             if process.is_alive():
                 process.terminate()

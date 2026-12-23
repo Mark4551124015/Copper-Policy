@@ -149,139 +149,16 @@ class CrossAttention(nn.Module):
         x: torch.Tensor,
         context: Optional[torch.Tensor],
         context_mask: Optional[torch.Tensor] = None,
-        return_attn: bool = False,
-        attention_mode: str = "standard",
-        competitive_temperature: float = 1.0,
-        competitive_eps: float = 1e-6,
     ):
         if context is None:
-            out = torch.zeros_like(x)
-            return (out, None) if return_attn else out
+            return torch.zeros_like(x)
 
-        q = self.norm_q(self.q(x))        # [B, K, inner_dim]
-        k = self.norm_k(self.k(context))  # [B, N, inner_dim]
-        v = self.v(context)               # [B, N, inner_dim]
-
-        # Fast path: no attn needed and standard softmax → use flash attention
-        if not return_attn and attention_mode == "standard":
-            return self.o(scaled_dot_product_attention(
-                q, k, v, num_heads=self.num_heads, attn_mask=context_mask,
-            ))
-
-        # Manual multi-head path (when we need attn or custom attention mode)
-        B = q.shape[0]
-        K_tokens = q.shape[1]
-        N_tokens = k.shape[1]
-
-        q = q.reshape(B, K_tokens, self.num_heads, self.head_dim).transpose(1, 2)  # [B, nh, K, hd]
-        k = k.reshape(B, N_tokens, self.num_heads, self.head_dim).transpose(1, 2)  # [B, nh, N, hd]
-        v = v.reshape(B, N_tokens, self.num_heads, self.head_dim).transpose(1, 2)  # [B, nh, N, hd]
-
-        scale = self.head_dim ** -0.5
-        logits = q @ k.transpose(-2, -1) * scale  # [B, nh, K, N]
-
-        if context_mask is not None:
-            # context_mask is expected as additive mask [B, 1, K, N] or broadcastable
-            logits = logits + context_mask
-
-        if attention_mode == "standard":
-            attn = logits.softmax(dim=-1)  # [B, nh, K, N]
-        elif attention_mode == "competitive":
-            # Slot-attention style: each patch chooses its query first (softmax
-            # over queries), then each query normalises over its patches.
-            attn = (logits / competitive_temperature).softmax(dim=-2)  # over queries
-            attn = attn / attn.sum(dim=-1, keepdim=True).clamp_min(float(competitive_eps))
-        else:
-            raise ValueError(
-                f"Unsupported attention_mode={attention_mode!r}. "
-                "Expected 'standard' or 'competitive'."
-            )
-
-        out = attn @ v                                     # [B, nh, K, hd]
-        out = out.transpose(1, 2).reshape(B, K_tokens, self.inner_dim)
-        out = self.o(out)
-
-        return (out, attn) if return_attn else out
-
-
-class PerceiverResampler(nn.Module):
-    """Compress arbitrary-length visual tokens -> k fixed summary tokens via cross-attention.
-
-    Learnable queries [k, dim] attend to input visual tokens [N, dim_input].
-    K/V are projected directly from dim_input inside each CrossAttention layer,
-    so no separate kv_proj is needed and the output is already in hidden_dim.
-    """
-
-    def __init__(
-        self,
-        dim_input: int,
-        dim: int,
-        num_queries: int,
-        num_heads: int,
-        head_dim: int,
-        depth: int = 1,
-        mlp_ratio: float = 4.0,
-        eps: float = 1e-6,
-        dropout: float = 0.0,
-        learnable_queries: bool = True,
-    ):
-        super().__init__()
-        self.num_queries = num_queries
-        if learnable_queries:
-            self.queries = nn.Parameter(torch.zeros(1, num_queries, dim))
-            nn.init.normal_(self.queries, std=0.02)
-        else:
-            self.register_parameter("queries", None)
-
-        self.layers = nn.ModuleList()
-        for _ in range(depth):
-            self.layers.append(nn.ModuleList([
-                nn.LayerNorm(dim, eps=eps),
-                CrossAttention(dim, dim_input, num_heads, head_dim, eps=eps),
-                nn.LayerNorm(dim, eps=eps),
-                FeedForward(dim, int(dim * mlp_ratio), dropout=dropout),
-            ]))
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        query_tokens: Optional[torch.Tensor] = None,
-        context_mask: Optional[torch.Tensor] = None,
-        return_attn: bool = False,
-        attention_mode: str = "standard",
-        competitive_temperature: float = 1.0,
-        competitive_eps: float = 1e-6,
-    ):
-        # x: [B, N, dim_input]  ->  [B, num_queries, dim]
-        if query_tokens is None:
-            if self.queries is None:
-                raise RuntimeError("PerceiverResampler was constructed without learnable queries; query_tokens are required.")
-            q = self.queries.expand(x.shape[0], -1, -1)
-        else:
-            q = query_tokens
-        last_attn = None
-
-        for layer_idx, (norm_q, cross_attn, norm_ffn, ffn) in enumerate(self.layers):
-            is_last = layer_idx == len(self.layers) - 1
-            need_attn = return_attn and is_last
-
-            ca_out = cross_attn(
-                norm_q(q), x,
-                context_mask=context_mask,
-                return_attn=need_attn,
-                attention_mode=attention_mode,
-                competitive_temperature=competitive_temperature,
-                competitive_eps=competitive_eps,
-            )
-            if need_attn:
-                delta, last_attn = ca_out
-            else:
-                delta = ca_out
-
-            q = q + delta
-            q = q + ffn(norm_ffn(q))
-
-        return (q, last_attn) if return_attn else q
+        q = self.norm_q(self.q(x))
+        k = self.norm_k(self.k(context))
+        v = self.v(context)
+        return self.o(scaled_dot_product_attention(
+            q, k, v, num_heads=self.num_heads, attn_mask=context_mask,
+        ))
 
 
 class ExpertBlock(nn.Module):
@@ -453,6 +330,7 @@ class FastWAMStyleMoT(nn.Module):
         num_heads: int,
         head_dim: int,
         use_gradient_checkpointing: bool = False,
+        gradient_checkpointing_interval: int = 1,
     ):
         super().__init__()
         if not expert_stacks or set(expert_stacks.keys()) != {"video", "action"}:
@@ -465,6 +343,9 @@ class FastWAMStyleMoT(nn.Module):
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.use_gradient_checkpointing = bool(use_gradient_checkpointing)
+        self.gradient_checkpointing_interval = int(gradient_checkpointing_interval)
+        if self.gradient_checkpointing_interval < 1:
+            raise ValueError("gradient_checkpointing_interval must be positive")
 
     def forward(
         self,
@@ -474,9 +355,43 @@ class FastWAMStyleMoT(nn.Module):
         expert_freqs: Optional[Dict[str, torch.Tensor]] = None,
         expert_context: Optional[Dict[str, torch.Tensor]] = None,
         expert_context_mask: Optional[Dict[str, torch.Tensor]] = None,
+        stop_action_gradient_to_future: bool = False,
+        *,
+        _checkpoint_layer_idx: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
         x = {k: v for k, v in expert_tokens.items()}
-        for layer_idx in range(self.num_layers):
+        # Whole-layer checkpointing is opt-in. Re-enter the same loop for one
+        # layer, without nesting the two per-block checkpoints inside it.
+        whole_layer = getattr(self, "checkpoint_whole_layer", False)
+        if (
+            whole_layer
+            and _checkpoint_layer_idx is None
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+            for layer_idx in range(self.num_layers):
+                x = torch.utils.checkpoint.checkpoint(
+                    FastWAMStyleMoT.forward,
+                    self,
+                    x,
+                    expert_time_mod,
+                    self_attn_mask,
+                    expert_freqs,
+                    expert_context,
+                    expert_context_mask,
+                    stop_action_gradient_to_future,
+                    _checkpoint_layer_idx=layer_idx,
+                    use_reentrant=False,
+                )
+            return x
+
+        layers = range(self.num_layers) if _checkpoint_layer_idx is None else (_checkpoint_layer_idx,)
+        for layer_idx in layers:
+            checkpoint_layer = (
+                self.use_gradient_checkpointing
+                and not whole_layer
+                and layer_idx % self.gradient_checkpointing_interval == 0
+            )
             packed = {}
             sizes = []
             for name in self.expert_order:
@@ -484,7 +399,7 @@ class FastWAMStyleMoT(nn.Module):
                 freqs = expert_freqs[name] if expert_freqs is not None else None
                 q, k, v, residual_x, gate_msa, shift_mlp, scale_mlp, gate_mlp = gradient_checkpoint_forward(
                     block,
-                    self.use_gradient_checkpointing,
+                    checkpoint_layer,
                     mode="build_attention_io",
                     x=x[name],
                     time_mod=expert_time_mod[name],
@@ -506,6 +421,7 @@ class FastWAMStyleMoT(nn.Module):
             use_factorized_fastwam = (
                 self_attn_mask is not None
                 and self.expert_order == ["video", "action"]
+                and not getattr(self, "video_attends_action", False)
             )
 
             if use_factorized_fastwam:
@@ -519,8 +435,12 @@ class FastWAMStyleMoT(nn.Module):
                     num_heads=self.num_heads,
                     attn_mask=video_mask,
                 )
-                k_action_cat = torch.cat([packed["video"]["k"], packed["action"]["k"]], dim=1)
-                v_action_cat = torch.cat([packed["video"]["v"], packed["action"]["v"]], dim=1)
+                video_k = packed["video"]["k"]
+                video_v = packed["video"]["v"]
+                if stop_action_gradient_to_future:
+                    video_k, video_v = video_k.detach(), video_v.detach()
+                k_action_cat = torch.cat([video_k, packed["action"]["k"]], dim=1)
+                v_action_cat = torch.cat([video_v, packed["action"]["v"]], dim=1)
                 mixed_action = scaled_dot_product_attention(
                     packed["action"]["q"],
                     k_action_cat,
@@ -533,6 +453,8 @@ class FastWAMStyleMoT(nn.Module):
                     "action": mixed_action,
                 }
             else:
+                if stop_action_gradient_to_future:
+                    raise ValueError("stop_action_gradient_to_future requires the standard asymmetric video/action routing")
                 q_cat = torch.cat([packed[name]["q"] for name in self.expert_order], dim=1)
                 k_cat = torch.cat([packed[name]["k"] for name in self.expert_order], dim=1)
                 v_cat = torch.cat([packed[name]["v"] for name in self.expert_order], dim=1)
@@ -555,7 +477,7 @@ class FastWAMStyleMoT(nn.Module):
                 ctx_mask = expert_context_mask[name] if expert_context_mask is not None else None
                 x[name] = gradient_checkpoint_forward(
                     block,
-                    self.use_gradient_checkpointing,
+                    checkpoint_layer,
                     mode="apply_post",
                     residual_x=packed[name]["residual_x"],
                     mixed_attn_out=mixed_by_name[name],

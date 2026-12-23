@@ -23,15 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from inference.config import VA_CONFIGS
-from inference.robotwin_stats import (
-    normalize_robotwin_qpos_action_mode,
-    resolve_robotwin_action_space_stats,
-    resolve_robotwin_feature_stats,
-    select_action_space_stats,
+from wan_va.modules.policy_checkpoint import (
+    build_action_denormalizer, checkpoint_stats, configure_policy, load_policy_weights,
 )
-from inference.precision import _keep_selected_tensors_fp32
-from inference.model import build_semantic_mot_model
+from wan_va.configs import VA_CONFIGS
+from wan_va.dataset.robotwin_stats import normalize_robotwin_qpos_action_mode
+from wan_va.distributed.ddp_config import _keep_selected_tensors_fp32
+from wan_va.modules.semantic_mot_utils import build_semantic_mot_model
 from wan_va.modules.vjepa_hub import load_vjepa_model
 
 logger = logging.getLogger(__name__)
@@ -99,7 +97,7 @@ def _maybe_compile_callable(
     mode: str,
     disable_cudagraphs: bool = False,
 ):
-    if not enabled or os.environ.get("COPPER_DISABLE_COMPILE") == "1":
+    if not enabled:
         return fn
 
     compile_fn = getattr(torch, "compile", None)
@@ -190,36 +188,8 @@ def _config_from_checkpoint_or_registry(payload: dict, config_name: str):
     if isinstance(config_overrides, dict):
         for key, value in config_overrides.items():
             cfg[key] = copy.deepcopy(value)
-    dataset_env = {
-        "config_robotwin_train": "COPPER_ROBOTWIN_DATASET",
-        "config_realbot_train": "COPPER_REALROBOT_DATASET",
-    }.get(config_name)
-    if dataset_env and os.environ.get(dataset_env):
-        dataset_root = Path(os.environ[dataset_env]).expanduser()
-        cfg.dataset_path = str(dataset_root)
-        cfg.empty_emb_path = str(dataset_root / "empty_emb.pt")
-        cfg.dino_spatial_norm_path = str(dataset_root / "vjepa_spatial_norm.json")
-    cfg.pretrain_video_backbone = ""
+    configure_policy(cfg, payload, views=3, action_dim=14)
     return cfg
-
-
-def _resolve_project_path(path_like: Any) -> Any:
-    if _is_none_like(path_like):
-        return path_like
-    path = Path(os.path.expanduser(os.path.expandvars(str(path_like))))
-    if not path.is_absolute():
-        path = (PROJECT_ROOT / path).resolve()
-    return str(path)
-
-
-def _resolve_eval_cfg_paths(cfg) -> None:
-    for key in (
-        "dataset_path",
-        "empty_emb_path",
-        "dino_spatial_norm_path",
-    ):
-        if hasattr(cfg, key):
-            setattr(cfg, key, _resolve_project_path(getattr(cfg, key)))
 
 
 def _validate_robotwin_eval_cfg(cfg) -> None:
@@ -231,11 +201,8 @@ def _validate_robotwin_eval_cfg(cfg) -> None:
         "use_proprio",
         "proprio_dim",
         "proprio_norm_mode",
-        "proprio_norm_stat",
         "action_norm_mode",
-        "norm_stat",
         "robotwin_qpos_action_mode",
-        "robotwin_current_view_resize_mode",
         "future_blocks",
         "action_per_frame",
     )
@@ -325,25 +292,12 @@ def load_model(
             "Checkpoint/config is missing explicit `use_proprio`. "
             "RobotWin eval disables implicit inference to avoid train/eval mismatch."
         )
-    _resolve_eval_cfg_paths(cfg)
     if not bool(getattr(cfg, "use_proprio", False)):
         cfg.proprio_dim = 0
     _validate_robotwin_eval_cfg(cfg)
 
     model, _model_cfg = build_semantic_mot_model(cfg, device=device, dtype=dtype)
-    state_dict = payload.get("state_dict", payload)
-    incompatible = model.load_state_dict(state_dict, strict=False)
-    missing_trained_dino = [
-        key for key in incompatible.missing_keys if "_dino_encoder.model." in key
-    ]
-    if missing_trained_dino:
-        preview = ", ".join(missing_trained_dino[:3])
-        suffix = " ..." if len(missing_trained_dino) > 3 else ""
-        raise RuntimeError(
-            "Checkpoint is missing trained DINO weights required for deployment "
-            f"({len(missing_trained_dino)} tensors; e.g. {preview}{suffix}). "
-            "Refusing to use randomly initialized DINO parameters."
-        )
+    load_policy_weights(model, payload)
     model = model.to(device=device, dtype=dtype)
 
     use_custom_fp32_precision = bool(
@@ -532,9 +486,8 @@ def extract_anchor_vjepa(
             f"got {len(per_view_num_spatial_tokens)} sizes for {len(views)} views"
         )
 
-    # The realbot geometry is [256x320, 128x160, 128x160].  Run views with
-    # equal spatial shapes in one V-JEPA batch: this preserves every view's
-    # token geometry while reducing three encoder launches to two.
+    # Group the two 128x160 wrist views in one V-JEPA batch and encode
+    # the 256x320 head view separately to preserve each view's token grid.
     shape_groups: dict[tuple[int, int], list[int]] = {}
     for view_idx, view in enumerate(views):
         shape_groups.setdefault((int(view.shape[-2]), int(view.shape[-1])), []).append(view_idx)
@@ -591,176 +544,6 @@ def extract_anchor_vjepa(
     return empty, empty, spatial
 
 
-def _build_action_affine_params(mode: str, center: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if mode == "z-score":
-        affine_scale = 1.0 / (scale + 1e-8)
-        affine_offset = -center / (scale + 1e-8)
-        return affine_scale, affine_offset
-
-    input_min = center.copy()
-    input_max = scale.copy()
-    input_range = input_max - input_min
-    ignore_dim = input_range < 1e-4
-    safe_range = input_range.copy()
-    safe_range[ignore_dim] = 2.0
-
-    affine_scale = 2.0 / safe_range
-    affine_offset = -1.0 - affine_scale * input_min
-    affine_offset[ignore_dim] = -input_min[ignore_dim]
-    return affine_scale, affine_offset
-
-
-def _checkpoint_normalization(cfg, name: str) -> dict[str, Any] | None:
-    """Return normalization captured at training time, if this is a new checkpoint."""
-    payload = getattr(cfg, "checkpoint_normalization", None)
-    if not isinstance(payload, dict):
-        return None
-    value = payload.get(name)
-    return dict(value) if isinstance(value, dict) else None
-
-
-def build_action_denormalizer(cfg, clip_norm: float | None = 5.0):
-    embedded = _checkpoint_normalization(cfg, "action")
-    if embedded is not None:
-        mode = str(embedded["mode"]).lower()
-        center = np.asarray(embedded["center"], dtype=np.float32)
-        scale = np.asarray(embedded["scale"], dtype=np.float32)
-        zscore_exclude_dims = tuple(int(x) for x in embedded.get("zscore_exclude_dims", ()))
-        if center.ndim != 1 or scale.ndim != 1 or center.shape != scale.shape:
-            raise ValueError("Invalid checkpoint action normalization statistics.")
-        affine_scale, affine_offset = _build_action_affine_params(mode, center, scale)
-
-        def denormalize(action_norm: np.ndarray) -> np.ndarray:
-            if clip_norm is not None:
-                action_norm = np.clip(action_norm, -float(clip_norm), float(clip_norm))
-            physical = (action_norm - affine_offset) / affine_scale
-            if mode == "z-score" and zscore_exclude_dims:
-                physical[..., list(zscore_exclude_dims)] = action_norm[..., list(zscore_exclude_dims)]
-            return physical
-
-        return denormalize
-
-    norm_stat = dict(cfg.norm_stat)
-    zscore_exclude_dims = tuple(int(x) for x in (getattr(cfg, "action_zscore_exclude_dims", ()) or ()))
-    mode = str(getattr(cfg, "action_norm_mode", "auto") or "auto").lower()
-    action_space = infer_robotwin_action_space(cfg)
-    qpos_action_mode = infer_robotwin_qpos_action_mode(cfg)
-    action_horizon = int(getattr(cfg, "future_blocks")) * int(getattr(cfg, "action_per_frame"))
-    if action_space == "joint":
-        try:
-            selected = select_action_space_stats(
-                norm_stat,
-                qpos_action_mode=qpos_action_mode,
-                action_horizon=action_horizon,
-                allow_top_level=True,
-            )
-            norm_stat = dict(selected)
-        except KeyError:
-            norm_stat = resolve_robotwin_action_space_stats(
-                dataset_path=str(getattr(cfg, "dataset_path")),
-                qpos_action_mode=qpos_action_mode,
-                action_horizon=action_horizon,
-                dataset_variant=getattr(cfg, "dataset_variant", "mix"),
-                dataset_repo_allowlist=getattr(cfg, "dataset_repo_allowlist", None),
-            )
-    try:
-        if mode in {"auto", ""}:
-            if "mean" in norm_stat and "std" in norm_stat:
-                mode = "z-score"
-            elif "min" in norm_stat and "max" in norm_stat:
-                mode = "min/max"
-            elif "q01" in norm_stat and "q99" in norm_stat:
-                mode = "q01/q99"
-            else:
-                raise KeyError(
-                    "norm_stat must contain either mean/std, min/max, or q01/q99. "
-                    f"Available keys: {sorted(norm_stat.keys())}"
-                )
-
-        if mode == "z-score":
-            center = np.array(norm_stat["mean"], dtype=np.float32)
-            scale = np.array(norm_stat["std"], dtype=np.float32)
-        elif mode == "min/max":
-            center = np.array(norm_stat["min"], dtype=np.float32)
-            scale = np.array(norm_stat["max"], dtype=np.float32)
-        elif mode == "q01/q99":
-            center = np.array(norm_stat["q01"], dtype=np.float32)
-            scale = np.array(norm_stat["q99"], dtype=np.float32)
-        else:
-            raise ValueError(f"Unsupported action_norm_mode={mode!r}")
-    except KeyError:
-        if action_space == "joint":
-            merged = resolve_robotwin_action_space_stats(
-                dataset_path=str(getattr(cfg, "dataset_path")),
-                qpos_action_mode=qpos_action_mode,
-                action_horizon=action_horizon,
-                dataset_variant=getattr(cfg, "dataset_variant", "mix"),
-                dataset_repo_allowlist=getattr(cfg, "dataset_repo_allowlist", None),
-            )
-        else:
-            merged = resolve_robotwin_feature_stats(
-                dataset_path=str(getattr(cfg, "dataset_path")),
-                feature_key="action",
-                dataset_variant=getattr(cfg, "dataset_variant", "mix"),
-                dataset_repo_allowlist=getattr(cfg, "dataset_repo_allowlist", None),
-            )
-        merged.update(norm_stat)
-        norm_stat = merged
-        if mode in {"auto", ""}:
-            if "mean" in norm_stat and "std" in norm_stat:
-                mode = "z-score"
-            elif "min" in norm_stat and "max" in norm_stat:
-                mode = "min/max"
-            elif "q01" in norm_stat and "q99" in norm_stat:
-                mode = "q01/q99"
-            else:
-                raise KeyError(
-                    "Resolved RobotWin action stats must contain either mean/std, min/max, or q01/q99. "
-                    f"Available keys: {sorted(norm_stat.keys())}"
-                )
-        if mode == "z-score":
-            center = np.array(norm_stat["mean"], dtype=np.float32)
-            scale = np.array(norm_stat["std"], dtype=np.float32)
-        elif mode == "min/max":
-            center = np.array(norm_stat["min"], dtype=np.float32)
-            scale = np.array(norm_stat["max"], dtype=np.float32)
-        elif mode == "q01/q99":
-            center = np.array(norm_stat["q01"], dtype=np.float32)
-            scale = np.array(norm_stat["q99"], dtype=np.float32)
-        else:
-            raise ValueError(f"Unsupported action_norm_mode={mode!r}")
-    if center.ndim == 0 or scale.ndim == 0:
-        raise ValueError("Invalid scalar RobotWin action normalization stats.")
-
-    affine_scale, affine_offset = _build_action_affine_params(mode, center, scale)
-
-    def denormalize(action_norm: np.ndarray) -> np.ndarray:
-        if clip_norm is not None:
-            action_norm = np.clip(action_norm, -float(clip_norm), float(clip_norm))
-        physical = (action_norm - affine_offset) / affine_scale
-        if mode == "z-score" and zscore_exclude_dims:
-            physical[..., list(zscore_exclude_dims)] = action_norm[..., list(zscore_exclude_dims)]
-        return physical
-
-    return denormalize
-
-
-def _lookup_feature_stats(stats: Dict[str, Any], feature_key: str) -> Dict[str, Any]:
-    if feature_key in stats and isinstance(stats[feature_key], dict):
-        return stats[feature_key]
-    fallback_paths = (("state", "default"), ("observation", "state"))
-    for path in fallback_paths:
-        cur: Any = stats
-        for part in path:
-            if not isinstance(cur, dict) or part not in cur:
-                cur = None
-                break
-            cur = cur[part]
-        if isinstance(cur, dict):
-            return cur
-    raise KeyError(f"Could not find proprio stats for {feature_key!r}")
-
-
 def build_proprio_normalizer(cfg) -> dict[str, Any] | None:
     if not bool(getattr(cfg, "use_proprio", False)) or int(getattr(cfg, "proprio_dim", 0) or 0) <= 0:
         return None
@@ -773,48 +556,20 @@ def build_proprio_normalizer(cfg) -> dict[str, Any] | None:
             "Only 'z-score', 'min/max', 'q01/q99', and 'none' are allowed."
         )
 
-    embedded = _checkpoint_normalization(cfg, "proprio")
-    if embedded is not None:
-        if str(embedded.get("mode", "")).lower() != mode:
-            raise ValueError(
-                "Checkpoint proprio normalization mode does not match the resolved model config: "
-                f"checkpoint={embedded.get('mode')!r}, config={mode!r}."
-            )
-        center = torch.as_tensor(embedded["center"], dtype=torch.float32)
-        scale = torch.as_tensor(embedded["scale"], dtype=torch.float32)
-        return {
-            "mode": mode,
-            "center": center.flatten(),
-            "scale": scale.flatten(),
-            "clip": float(embedded.get("clip", getattr(cfg, "proprio_norm_clip", 5.0))),
-            "zscore_exclude_dims": tuple(int(x) for x in embedded.get("zscore_exclude_dims", ())),
-        }
-
-    explicit = getattr(cfg, "proprio_norm_stat", None)
-    if explicit is None:
-        field_stats = resolve_robotwin_feature_stats(
-            dataset_path=str(getattr(cfg, "dataset_path")),
-            feature_key="observation.state",
-            dataset_variant=getattr(cfg, "dataset_variant", "mix"),
-            dataset_repo_allowlist=getattr(cfg, "dataset_repo_allowlist", None),
+    embedded = checkpoint_stats(cfg, "proprio")
+    if str(embedded.get("mode", "")).lower() != mode:
+        raise ValueError(
+            "Checkpoint proprio normalization mode does not match the resolved model config: "
+            f"checkpoint={embedded.get('mode')!r}, config={mode!r}."
         )
-    else:
-        field_stats = _lookup_feature_stats(explicit, "observation.state")
-    if mode == "z-score":
-        center = torch.as_tensor(field_stats["mean"], dtype=torch.float32)
-        scale = torch.as_tensor(field_stats["std"], dtype=torch.float32)
-    elif mode == "q01/q99":
-        center = torch.as_tensor(field_stats["q01"], dtype=torch.float32)
-        scale = torch.as_tensor(field_stats["q99"], dtype=torch.float32)
-    else:
-        center = torch.as_tensor(field_stats["min"], dtype=torch.float32)
-        scale = torch.as_tensor(field_stats["max"], dtype=torch.float32)
+    center = torch.as_tensor(embedded["center"], dtype=torch.float32)
+    scale = torch.as_tensor(embedded["scale"], dtype=torch.float32)
     return {
         "mode": mode,
         "center": center.flatten(),
         "scale": scale.flatten(),
-        "clip": float(getattr(cfg, "proprio_norm_clip", 5.0)),
-        "zscore_exclude_dims": tuple(int(x) for x in (getattr(cfg, "proprio_zscore_exclude_dims", ()) or ())),
+        "clip": float(embedded.get("clip", getattr(cfg, "proprio_norm_clip", 5.0))),
+        "zscore_exclude_dims": tuple(int(x) for x in embedded.get("zscore_exclude_dims", ())),
     }
 
 
@@ -1190,28 +945,16 @@ class SemanticMoTRobotWinPolicy:
         else:
             self.future_semantic_steps = int(future_semantic_steps)
         self.timing_enabled = bool(timing_enabled)
-        self.profile_infer = str(os.environ.get("MTLBOT_PROFILE_INFER", "")).strip().lower() in {
+        profile_infer = os.getenv("COPPER_PROFILE_INFER", os.getenv("MTLBOT_PROFILE_INFER", ""))
+        self.profile_infer = profile_infer.strip().lower() in {
             "1", "true", "yes", "on",
         }
         self.compile_infer_action = bool(compile_infer_action and device != "cpu")
         self.static_rtc_prefix_graphs = bool(static_rtc_prefix_graphs and self.compile_infer_action)
         self.rtc_prefix_graph_max_length = max(0, int(rtc_prefix_graph_max_length))
-        self.compile_vjepa = self.teacher_type == "vjepa" and device != "cpu" and os.environ.get("COPPER_DISABLE_COMPILE") != "1"
+        self.compile_vjepa = self.teacher_type == "vjepa" and device != "cpu"
         self.compile_mode = str(compile_mode).strip() or "reduce-overhead"
-        # No-spatial and VLA ablations have a different (shorter) action-cache
-        # layout than the regular model: the former removes current spatial
-        # tokens and the latter removes abstract anchor tokens. With PyTorch
-        # 2.9, materializing their seven RTC prefix-specialized action CUDA
-        # Graphs can corrupt the CUDA-Graph checkpoint allocator
-        # (``curr_block->next`` assertion during replay).
-        # This is a CUDA-Graph runtime bug, not an Inductor compilation
-        # limitation: retain torch.compile fusion but keep these action calls
-        # out of CUDA Graph capture.  Spatial models retain their established
-        # reduce-overhead CUDA-Graph path unchanged.
-        self.disable_action_cudagraphs = (
-            str(getattr(self.cfg, "current_spatial_mode", "off")).strip().lower() == "off"
-            or not bool(getattr(self.cfg, "use_abstract_anchor_tokens", True))
-        )
+        self.disable_action_cudagraphs = False
         self._cuda_blas_initialized_threads: set[int] = set()
 
         if device.startswith("cuda"):
@@ -1223,8 +966,7 @@ class SemanticMoTRobotWinPolicy:
 
         if self.teacher_type == "vjepa":
             self.vjepa_model = load_vjepa_encoder(vjepa_model_name, device, model_dtype)
-            # Profile this fixed-shape encoder independently from the action
-            # graph.  RealBot has one head shape and one shared wrist shape.
+            # Compile the encoder separately for the head and wrist resolutions.
             self.vjepa_model = _maybe_compile_callable(
                 self.vjepa_model,
                 name="SemanticMoTRobotWinPolicy.vjepa_encoder",
@@ -1869,7 +1611,7 @@ def get_model(usr_args: Dict[str, Any]):
     ckpt_path = usr_args.get("ckpt_setting")
     if _is_none_like(ckpt_path):
         raise ValueError("`ckpt_setting` is required and must be a valid checkpoint path.")
-    config_name = str(usr_args.get("config_name") or "config_robotwin_train")
+    config_name = str(usr_args.get("config_name") or "iclr_robotwin_base")
 
     device = str(usr_args.get("device") or "cuda")
     if device.startswith("cuda") and not torch.cuda.is_available():

@@ -2,8 +2,8 @@ policy_name: mot_policy
 task_name: null
 task_config: null
 ckpt_setting: null
-config_name: config_robotwin_train
-t5_dir: pretrained_weights/text_encoder/wan22_ti2v_5b
+config_name: iclr_robotwin_base
+t5_dir: pretrained_weights/WAN22
 seed: 0
 instruction_type: seen
 eval_num_episodes: 100
@@ -22,7 +22,7 @@ negative_prompt: ""
 timing_enabled: false
 skip_get_obs_within_replan: true
 skip_expert_check: false
-eval_video_log: true
+eval_video_log: false
 compile_infer_action: true
 compile_mode: reduce-overhead
 
