@@ -26,8 +26,9 @@ The University of Hong Kong · The University of Sydney · Tsinghua University �
 
 ## 📢 最新动态
 
-- 我们修复了 BF16 训练精度问题，并更新了 [LIBERO 和 RoboTwin 权重](https://huggingface.co/Mark455/Copper-Policy)。使用 `--public` 即可评测。
-- 🎉 我们的论文 [Copper-Policy](https://arxiv.org/abs/2609.32779) 已被 **ICLR 2027** 录用！
+- **2026 年 12 月 24 日** · 我们修复了 BF16 训练精度问题，并更新了 [LIBERO 和 RoboTwin 权重](https://huggingface.co/Mark455/Copper-Policy)。使用 `--public` 即可评测。
+- **2026 年 12 月 18 日** · 🎉 我们的论文 [Copper-Policy](https://arxiv.org/abs/2609.32779) 已被 **ICLR 2027** 录用！
+- **2026 年 10 月 5 日** · 首次发布 Copper-Policy，公开 [LIBERO 和 RoboTwin 权重](https://huggingface.co/Mark455/Copper-Policy/tree/495d72442f4d210c5a01176df81dd81c54930dc8)。
 
 ## ✨ 项目简介
 

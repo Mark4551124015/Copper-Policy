@@ -26,8 +26,9 @@ The University of Hong Kong · The University of Sydney · Tsinghua University �
 
 ## 📢 News
 
-- We updated the [LIBERO and RoboTwin checkpoints](https://huggingface.co/Mark455/Copper-Policy) after fixing a BF16 training precision issue. Use `--public` to evaluate them.
-- 🎉 Our paper [Copper-Policy](https://arxiv.org/abs/2609.32779) has been accepted at **ICLR 2027**!
+- **Dec 24, 2026** · We updated the [LIBERO and RoboTwin checkpoints](https://huggingface.co/Mark455/Copper-Policy) after fixing a BF16 training precision issue. Use `--public` to evaluate them.
+- **Dec 18, 2026** · 🎉 Our paper [Copper-Policy](https://arxiv.org/abs/2609.32779) has been accepted at **ICLR 2027**!
+- **Oct 5, 2026** · First Release of Copper-Policy with [LIBERO and RoboTwin checkpoints](https://huggingface.co/Mark455/Copper-Policy/tree/495d72442f4d210c5a01176df81dd81c54930dc8).
 
 ## ✨ Overview
 
