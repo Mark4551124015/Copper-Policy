@@ -90,9 +90,11 @@ LIBERO 和 LIBERO-Plus 每次重规划都会用指定种子重置动作噪声生
 | 数据 | 准备方式 | 目录变量和默认值 | 缓存 |
 | --- | --- | --- | ---: |
 | [LIBERO v2.1](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) | `bash preprocess.sh` 自动下载缺少的套件 | `DATASET_DIR`（`data/libero`） | 约 240 GiB |
-| RoboTwin clean v2.1 | 自备本地数据，或从 [v3.0](https://huggingface.co/datasets/hxma/RoboTwin-LeRobot-v3.0) 转换 | `ROBOTWIN_DATASET_DIR`（`data/robotwin`） | 约 559 GiB |
+| [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1/tree/230fa00840bc49eead3fb71147582f652018b076) | 下载训练原始数据，或从 [v3.0](https://huggingface.co/datasets/hxma/RoboTwin-LeRobot-v3.0) 转换 | `ROBOTWIN_DATASET_DIR`（`data/robotwin`） | 约 559 GiB |
 
 ### RoboTwin 数据应该怎么放？
+
+下载包约 8 GB，解压后另占约 8 GB。归档只含 `data/`、`meta/` 和 `videos/`，包括原始指令和逐局统计。预处理会生成 T5 向量，默认还会生成 LMDB 和 V-JEPA 缓存。
 
 数据根目录下应有 50 个 `<task>/aloha-agilex_clean_50/` 子目录，每个任务 50 局，帧率为 30 Hz。已有 LeRobot v2.1 数据可直接按 [README](README_zh.md#robotwin-训练) 预处理。
 

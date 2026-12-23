@@ -55,11 +55,8 @@ Copper-Policy jointly learns a compact world representation and a robot policy. 
 - [x] Encoder downloads and simulator setup
 - [x] [Real-robot policy server](https://github.com/Mark4551124015/Copper-Policy/blob/23d1a9461c55b917546b5c0a92eaae5e857109e5/README.md#-real-robot) (previous release)
 - [x] **Training code**
-
-### TODO
-
 - [x] [Model checkpoints](https://huggingface.co/Mark455/Copper-Policy)
-- [ ] Datasets
+- [x] Training data · [LIBERO](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) · [RoboTwin Clean](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1)
 
 ## Setup
 
@@ -172,10 +169,17 @@ bash train.sh --run-name copper-libero
 
 ### RoboTwin training
 
-Prepare a local copy of the clean RoboTwin data in LeRobot v2.1 format.
+Download [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1) and extract it into an empty directory. If you already have this data, set `ROBOTWIN_DATASET_DIR` and start at preprocessing.
 
 ```bash
-export ROBOTWIN_DATASET_DIR=/path/to/robotwin-v21
+.venv291-robotwin/bin/hf download Mark455/RoboTwin-Clean-LeRobot-v2.1 \
+  robotwin_clean_v21.tar SHA256SUMS --repo-type dataset --local-dir data/downloads \
+  --revision 230fa00840bc49eead3fb71147582f652018b076
+export ROBOTWIN_DATASET_DIR="$PWD/data/robotwin"
+(cd data/downloads && sha256sum -c SHA256SUMS) &&
+  mkdir -p "$ROBOTWIN_DATASET_DIR" &&
+  tar -xf data/downloads/robotwin_clean_v21.tar -C "$ROBOTWIN_DATASET_DIR"
+
 bash preprocess_robotwin.sh
 BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
 ```

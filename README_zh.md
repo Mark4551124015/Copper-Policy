@@ -55,11 +55,8 @@ Copper-Policy 联合学习紧凑的世界表征与机器人策略。通过任务
 - [x] 编码器下载与模拟器安装
 - [x] [真机策略服务端](https://github.com/Mark4551124015/Copper-Policy/blob/23d1a9461c55b917546b5c0a92eaae5e857109e5/README.md#-real-robot)（上一版）
 - [x] **训练代码**
-
-### TODO
-
 - [x] [模型权重](https://huggingface.co/Mark455/Copper-Policy)
-- [ ] 数据集
+- [x] 训练数据 · [LIBERO](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91) · [RoboTwin Clean](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1)
 
 ## 安装
 
@@ -172,10 +169,17 @@ bash train.sh --run-name copper-libero
 
 ### RoboTwin 训练
 
-请准备本地 LeRobot v2.1 格式的 RoboTwin clean 数据。
+下载 [RoboTwin Clean v2.1](https://huggingface.co/datasets/Mark455/RoboTwin-Clean-LeRobot-v2.1)，将其解压到空目录。已有这份数据时，直接指定 `ROBOTWIN_DATASET_DIR` 并从预处理开始。
 
 ```bash
-export ROBOTWIN_DATASET_DIR=/path/to/robotwin-v21
+.venv291-robotwin/bin/hf download Mark455/RoboTwin-Clean-LeRobot-v2.1 \
+  robotwin_clean_v21.tar SHA256SUMS --repo-type dataset --local-dir data/downloads \
+  --revision 230fa00840bc49eead3fb71147582f652018b076
+export ROBOTWIN_DATASET_DIR="$PWD/data/robotwin"
+(cd data/downloads && sha256sum -c SHA256SUMS) &&
+  mkdir -p "$ROBOTWIN_DATASET_DIR" &&
+  tar -xf data/downloads/robotwin_clean_v21.tar -C "$ROBOTWIN_DATASET_DIR"
+
 bash preprocess_robotwin.sh
 BENCHMARK=robotwin bash train.sh --run-name copper-robotwin
 ```
