@@ -10,7 +10,7 @@
 
 We fixed a numerical precision issue affecting BF16 training and pinned the environment to PyTorch 2.9.1+cu130, CUDA 13.0, and cuDNN 9.15.1. After retraining, we observed higher success rates on **LIBERO-Plus** and **RoboTwin Clean → Randomized** than we reported in the paper. Results can vary across runs.
 
-To reproduce the comparison, replace `--ckpt public` with `--ckpt /path/to/checkpoint.pt` and point it to your new checkpoint. For RoboTwin, train on clean demonstrations and evaluate with `--task-config demo_randomized`.
+Use `--public` to evaluate the updated checkpoints. The RoboTwin policy was trained on clean demonstrations. Add `--task-config demo_randomized` to evaluate it on randomized scenes.
 
 ### How do I run one episode or the full benchmark?
 
@@ -25,7 +25,7 @@ To run a full benchmark on one GPU, keep the task and episode settings and chang
 
 No. The launchers prepare UMT5, DINOv2, and V-JEPA. Evaluation also skips the training caches and the Wan video transformer.
 
-Use `--ckpt public` to download the [published checkpoint](https://huggingface.co/Mark455/Copper-Policy/tree/495d72442f4d210c5a01176df81dd81c54930dc8). To evaluate your own model, replace `public` with the `.pt` path in `train_out/<run-name>/latest_checkpoint.json`.
+Use `--public` to download the [published checkpoint](https://huggingface.co/Mark455/Copper-Policy/tree/7986eb454933f41d16c52263414caa593a694aa2). To evaluate your own model, pass `--ckpt PATH` with the `.pt` path from `train_out/<run-name>/latest_checkpoint.json`.
 
 | Benchmark | Local path to the published checkpoint |
 | --- | --- |

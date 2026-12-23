@@ -15,7 +15,8 @@ Usage:
 Options:
   --suite NAME             LIBERO suite to run (default: libero_10)
   --suites "A B ..."       Space-separated suites to run
-  --ckpt PATH|public       Local checkpoint or official Copper-Policy weights
+  --public                 Download and evaluate the official Copper-Policy weights
+  --ckpt PATH              Evaluate a local checkpoint instead
   --plus                   Use LIBERO-Plus (one episode per task by default)
   --out-dir PATH           Override outputs/<benchmark>/<config>_YYYYMMDD_HHMMSS
   --num-gpus N             Use GPUs 0..N-1 when CUDA_VISIBLE_DEVICES is unset
@@ -140,8 +141,12 @@ while [[ $# -gt 0 ]]; do
             SUITES="$2"
             shift 2
             ;;
+        --public)
+            select_checkpoint public
+            shift
+            ;;
         --ckpt)
-            CKPT="$2"
+            select_checkpoint "${2:-}"
             shift 2
             ;;
         --out-dir)
@@ -253,7 +258,7 @@ while [[ $# -gt 0 ]]; do
             shift
             for arg in "$@"; do
                 case "$arg" in
-                    --ckpt|--ckpt=*|--out-dir|--out-dir=*|--config-name|--config-name=*|--resume)
+                    --public|--ckpt|--ckpt=*|--out-dir|--out-dir=*|--config-name|--config-name=*|--resume)
                         echo "Run identity options cannot be overridden after -- ($arg)" >&2
                         exit 2 ;;
                 esac

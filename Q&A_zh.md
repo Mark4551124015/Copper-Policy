@@ -10,7 +10,7 @@
 
 我们修复了训练环境中的 BF16 数值精度问题，并将环境固定为 PyTorch 2.9.1+cu130、CUDA 13.0 和 cuDNN 9.15.1。重新训练后，**LIBERO-Plus** 和 **RoboTwin Clean → Randomized** 的成功率均高于论文报告值。每次复现的分数可能有所波动。
 
-复现时，请将评测命令中的 `--ckpt public` 换成 `--ckpt /path/to/checkpoint.pt`，指向新训练的权重。RoboTwin 使用 clean 示范数据训练，评测时加上 `--task-config demo_randomized`。
+用 `--public` 评测更新后的权重。RoboTwin 使用 clean 示范数据训练，评测随机场景时加上 `--task-config demo_randomized`。
 
 ### 怎么跑单局或全量评测？
 
@@ -25,7 +25,7 @@
 
 不需要。脚本会准备 UMT5、DINOv2 和 V-JEPA。评测无需训练缓存或 Wan 视频主干。
 
-用 `--ckpt public` 下载[公开权重](https://huggingface.co/Mark455/Copper-Policy/tree/495d72442f4d210c5a01176df81dd81c54930dc8)。评测自己的模型时，查看 `train_out/<run-name>/latest_checkpoint.json`，将 `public` 换成其中的 `.pt` 路径。
+用 `--public` 下载[公开权重](https://huggingface.co/Mark455/Copper-Policy/tree/7986eb454933f41d16c52263414caa593a694aa2)。评测自己的模型时，查看 `train_out/<run-name>/latest_checkpoint.json`，用 `--ckpt PATH` 指定其中的 `.pt` 路径。
 
 | 基准 | 公开权重的本地路径 |
 | --- | --- |

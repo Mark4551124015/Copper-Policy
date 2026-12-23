@@ -26,6 +26,7 @@ The University of Hong Kong · The University of Sydney · Tsinghua University �
 
 ## 📢 News
 
+- We updated the [LIBERO and RoboTwin checkpoints](https://huggingface.co/Mark455/Copper-Policy) after fixing a BF16 training precision issue. Use `--public` to evaluate them.
 - 🎉 Our paper [Copper-Policy](https://arxiv.org/abs/2609.32779) has been accepted at **ICLR 2027**!
 
 ## ✨ Overview
@@ -79,7 +80,7 @@ SwanLab training logs are enabled by default. After setup, sign in with `.venv-s
 
 ## Evaluate a checkpoint
 
-Use `--ckpt public` to download the published checkpoint or replace `public` with a local `.pt` path. Evaluation does not require training data.
+Use `--public` to download the published checkpoint or pass `--ckpt /path/to/checkpoint.pt` to evaluate a local model. Evaluation does not require training data.
 
 Choose **one episode** to check the setup on GPU 0 or **full evaluation** to run all tasks on eight GPUs. See the [Q&A](Q&A.md#evaluation) for single-GPU runs, resuming, and scores.
 
@@ -90,13 +91,13 @@ The first run prepares the simulator automatically.
 **One episode · task 0 in `libero_10`**
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash eval.sh --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
 **Full evaluation · 40 tasks × 50 episodes = 2,000 episodes**
 
 ```bash
-bash eval.sh --ckpt public \
+bash eval.sh --public \
   --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 50
 ```
 
@@ -107,13 +108,13 @@ Install ImageMagick’s MagickWand library before the first run. LIBERO-Plus use
 **One episode · task 0 in `libero_10`**
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash eval.sh --plus --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --plus --public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
 **Full evaluation · 10,030 perturbed tasks × 1 episode = 10,030 episodes**
 
 ```bash
-bash eval.sh --plus --ckpt public \
+bash eval.sh --plus --public \
   --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 1
 ```
 
@@ -129,13 +130,13 @@ bash scripts/setup_robotwin_sim.sh
 **One episode · `adjust_bottle`**
 
 ```bash
-bash eval_robotwin.sh --ckpt public --tasks adjust_bottle --gpu-id 0 --num-episodes 1
+bash eval_robotwin.sh --public --tasks adjust_bottle --gpu-id 0 --num-episodes 1
 ```
 
 **Full evaluation · 50 tasks × 50 episodes = 2,500 episodes (clean)**
 
 ```bash
-bash eval_robotwin.sh --ckpt public --tasks all --num-episodes 50 \
+bash eval_robotwin.sh --public --tasks all --num-episodes 50 \
   --gpu-ids 0,1,2,3,4,5,6,7
 ```
 

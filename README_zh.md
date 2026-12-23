@@ -26,6 +26,7 @@ The University of Hong Kong · The University of Sydney · Tsinghua University �
 
 ## 📢 最新动态
 
+- 我们修复了 BF16 训练精度问题，并更新了 [LIBERO 和 RoboTwin 权重](https://huggingface.co/Mark455/Copper-Policy)。使用 `--public` 即可评测。
 - 🎉 我们的论文 [Copper-Policy](https://arxiv.org/abs/2609.32779) 已被 **ICLR 2027** 录用！
 
 ## ✨ 项目简介
@@ -79,7 +80,7 @@ BENCHMARK=robotwin bash scripts/setup.sh  # RoboTwin
 
 ## 评测权重
 
-用 `--ckpt public` 自动下载公开权重，或将 `public` 替换为本地 `.pt` 路径。评测无需训练数据。
+用 `--public` 自动下载公开权重，或用 `--ckpt /path/to/checkpoint.pt` 评测本地权重。评测无需训练数据。
 
 每个基准任选一条命令。**单局**用 GPU 0 跑一个任务，适合检查环境。**全量**用八张卡跑所有任务。单卡全量评测、断点续跑和查看分数见[评测常见问题](Q&A_zh.md#评测)。
 
@@ -90,13 +91,13 @@ BENCHMARK=robotwin bash scripts/setup.sh  # RoboTwin
 **单局 · `libero_10`，任务 ID 为 0**
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash eval.sh --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
 **全量 · 40 个任务，每个任务 50 局，共 2,000 局**
 
 ```bash
-bash eval.sh --ckpt public \
+bash eval.sh --public \
   --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 50
 ```
 
@@ -107,13 +108,13 @@ bash eval.sh --ckpt public \
 **单局 · `libero_10`，任务 ID 为 0**
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash eval.sh --plus --ckpt public --suite libero_10 --task-range 0 1 --num-trials 1
+CUDA_VISIBLE_DEVICES=0 bash eval.sh --plus --public --suite libero_10 --task-range 0 1 --num-trials 1
 ```
 
 **全量 · 10,030 个扰动任务，每个任务 1 局，共 10,030 局**
 
 ```bash
-bash eval.sh --plus --ckpt public \
+bash eval.sh --plus --public \
   --suites "libero_spatial libero_object libero_goal libero_10" --num-trials 1
 ```
 
@@ -129,13 +130,13 @@ bash scripts/setup_robotwin_sim.sh
 **单局 · `adjust_bottle`**
 
 ```bash
-bash eval_robotwin.sh --ckpt public --tasks adjust_bottle --gpu-id 0 --num-episodes 1
+bash eval_robotwin.sh --public --tasks adjust_bottle --gpu-id 0 --num-episodes 1
 ```
 
 **全量 · clean 场景，50 个任务，每个任务 50 局，共 2,500 局**
 
 ```bash
-bash eval_robotwin.sh --ckpt public --tasks all --num-episodes 50 \
+bash eval_robotwin.sh --public --tasks all --num-episodes 50 \
   --gpu-ids 0,1,2,3,4,5,6,7
 ```
 

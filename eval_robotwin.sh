@@ -34,7 +34,8 @@ Usage:
 Options:
   --task NAME              RobotWin task name; repeatable
   --tasks "A B ..."        Space- or comma-separated task names
-  --ckpt PATH|public       Local checkpoint or official Copper-Policy weights
+  --public                 Download and evaluate the official Copper-Policy weights
+  --ckpt PATH              Evaluate a local checkpoint instead
   --out-dir PATH           Override outputs/robotwin/<config>_YYYYMMDD_HHMMSS
   --config-name NAME       wan_va config key (default: iclr_robotwin_base)
   --task-config NAME       RoboTwin task config yaml basename (default: demo_clean)
@@ -304,8 +305,12 @@ while [[ $# -gt 0 ]]; do
             TASKS="$2"
             shift 2
             ;;
+        --public)
+            select_checkpoint public
+            shift
+            ;;
         --ckpt)
-            CKPT="$2"
+            select_checkpoint "${2:-}"
             shift 2
             ;;
         --out-dir)
@@ -447,11 +452,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-if [[ -z "$CKPT" ]]; then
-    echo "CKPT must be set via --ckpt or environment." >&2
-    exit 2
-fi
 
 resolve_public_policy
 [[ -f "$CKPT" ]] || { echo "Checkpoint not found: $CKPT" >&2; exit 2; }

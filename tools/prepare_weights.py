@@ -13,28 +13,52 @@ DINO_REVISION = "cb41b68"
 WEIGHTS = Path("pretrained_weights")
 
 
-POLICY_REVISION = "495d72442f4d210c5a01176df81dd81c54930dc8"
+POLICY_REVISION = "7986eb454933f41d16c52263414caa593a694aa2"
 POLICY_SHA256 = {
+    "libero": "aabb88829dbbe6d89b65033951de4c017c4b0fa43de4cab0341a91ce45cd8da7",
+    "robotwin": "325898b9501fe057fd5c440e64b471bdb025b061d8472ddce4ece8075ba61115",
+}
+PREVIOUS_POLICY_SHA256 = {
     "libero": "0664cb8ea306ad9d0f282199055dc19b64d0af5c4e1dddc590ec7c3a72bc71e1",
     "robotwin": "9ec2a48e21a19e674bc7ac940038f8c6dbcb6eb4e67b4c91450cadb09dc2b8e2",
 }
 
 
-def prepare_policy(benchmark):
-    root = WEIGHTS / "copper_policy"
-    path = root / benchmark / "policy.pt"
-    if not path.is_file():
-        snapshot_download(
-            "Mark455/Copper-Policy", revision=POLICY_REVISION, local_dir=root,
-            allow_patterns=[f"{benchmark}/policy.pt"],
-        )
+def file_sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(8 * 1024**2), b""):
             digest.update(block)
-    if digest.hexdigest() != POLICY_SHA256[benchmark]:
-        raise ValueError(f"Expected the published {benchmark} policy at {path}. "
-                         "For a local checkpoint pass its path via --ckpt.")
+    return digest.hexdigest()
+
+
+def prepare_policy(benchmark):
+    root = WEIGHTS / "copper_policy"
+    filename = f"{benchmark}/policy.pt"
+    path = root / filename
+    expected = POLICY_SHA256[benchmark]
+    current = file_sha256(path) if path.is_file() else None
+    if current not in (None, expected, PREVIOUS_POLICY_SHA256[benchmark]):
+        raise ValueError(f"Unrecognized checkpoint at {path}. Move it before using --public "
+                         "or pass its path via --ckpt to evaluate it directly.")
+    if current != expected:
+        # Keep an existing policy usable until the new download passes verification.
+        staging = root / ".downloads" / POLICY_REVISION
+        snapshot_download(
+            "Mark455/Copper-Policy", revision=POLICY_REVISION, local_dir=staging,
+            allow_patterns=["config.json", filename], token=False,
+        )
+        config = json.loads((staging / "config.json").read_text())
+        spec = config["checkpoints"][benchmark]
+        if spec["file"] != filename or spec["sha256"] != expected:
+            raise ValueError(f"Unexpected {benchmark} policy in config.json")
+        candidate = staging / filename
+        if candidate.stat().st_size != spec["bytes"]:
+            raise ValueError(f"Unexpected size for {candidate}")
+        if file_sha256(candidate) != expected:
+            raise ValueError(f"SHA-256 mismatch for {candidate}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        candidate.replace(path)
     print(f"Verified {path}")
 
 

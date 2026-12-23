@@ -50,8 +50,21 @@ if [[ "$MODE" != cached && "$MODE" != online ]]; then
     exit 2
 fi
 
-# The released and locally trained policies share the same evaluation entrypoint.
+checkpoint_selected=0
+select_checkpoint() {
+    if (( checkpoint_selected )) || [[ -z "$1" || "$1" == --* ]]; then
+        echo "Choose either --public or --ckpt PATH." >&2
+        exit 2
+    fi
+    CKPT="$1"
+    checkpoint_selected=1
+}
+
 resolve_public_policy() {
+    if [[ -z "$CKPT" ]]; then
+        echo "Choose --public or provide a checkpoint with --ckpt PATH or CKPT." >&2
+        exit 2
+    fi
     if [[ "$CKPT" == public ]]; then
         mkdir -p pretrained_weights
         flock pretrained_weights/.download.lock "$PYTHON" -m tools.prepare_weights "$BENCHMARK-policy"
